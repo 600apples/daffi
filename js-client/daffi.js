@@ -10,7 +10,7 @@
  * same CDN release — you do NOT need to host or specify it yourself.
  *
  *   <!-- Load the JS client (pin to a specific release tag). MessagePack is built in. -->
- *   <script src="https://cdn.jsdelivr.net/gh/600apples/daffi@4.0.0/js-client/daffi.js"></script>
+ *   <script src="https://cdn.jsdelivr.net/gh/600apples/daffi@4.0.1/js-client/daffi.js"></script>
  *
  *   <script>
  *     // wsUrl is REQUIRED — there is no default.

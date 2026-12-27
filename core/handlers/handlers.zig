@@ -929,6 +929,7 @@ pub const ClientHandler = struct {
                 self.noteMemberGeneration(mb.name, mb.generation);
                 _ = try self.chan_mapper.upsert(conn, mb.name, mb.methods, knownGeneration(mb.generation));
             }
+            self.msg_store.setDirect(std.mem.eql(u8, client_hs.value.meta.type, "service"));
             self.storeResponse(message, consumed);
         } else {
             try self.mergeMembers(conn, message);

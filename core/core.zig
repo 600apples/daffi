@@ -223,6 +223,18 @@ const client_methods = [_]PyMethodDef{
         ,
     },
     .{
+        .ml_name  = "callFromClient",
+        .ml_meth  = cffi.callFromClient,
+        .ml_flags = 1,
+        .ml_doc   =
+            \\callFromClient(data, serde, is_bytes, receiver, func_name, timeout_ms, conn_num)
+            \\    -> (uuid, found_receiver, (data, flag, serde) | None | "disconnected" | "evicted")
+            \\
+            \\Send a request and wait for its response, releasing the GIL once for both.
+            \\None means timeout; the response can still be waited for by uuid.
+        ,
+    },
+    .{
         .ml_name  = "expireMessage",
         .ml_meth  = cffi.expireMessage,
         .ml_flags = 1,

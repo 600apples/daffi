@@ -303,25 +303,30 @@ pub const FrameDecoder = struct {
 pub fn receiveLoop(allocator: Allocator, freelist: ?*RecvFreelist, conn: anytype, ctx: anytype, comptime dispatch: anytype) anyerror!void {
     var decoder = if (freelist) |fl| FrameDecoder.initPooled(allocator, fl) else FrameDecoder.init(allocator);
     defer decoder.deinit();
-    var scratch: [16 * 1024]u8 = undefined;
-    while (true) {
-        if (try decoder.directBuffer(scratch.len)) |dst| {
-            const n = try conn.read(dst);
-            if (n == 0) return error.EOF;
-            if (try decoder.commit(n)) |message| {
-                if (!dispatch(ctx, message)) return error.Stopped;
-            }
-            conn.noteFrameProgress(decoder.partial());
-            continue;
+    var scratch: [recv_scratch_len]u8 = undefined;
+    while (true) try receiveOnce(&decoder, conn, &scratch, ctx, dispatch);
+}
+
+/// Scratch buffer for `receiveOnce` and `drainReadable`.
+pub const recv_scratch_len: usize = 16 * 1024;
+
+/// One blocking read of `receiveLoop`, dispatching every message it completes.
+pub fn receiveOnce(decoder: *FrameDecoder, conn: anytype, scratch: []u8, ctx: anytype, comptime dispatch: anytype) anyerror!void {
+    if (try decoder.directBuffer(scratch.len)) |dst| {
+        const n = try conn.read(dst);
+        if (n == 0) return error.EOF;
+        if (try decoder.commit(n)) |message| {
+            if (!dispatch(ctx, message)) return error.Stopped;
         }
-        const n = try conn.read(&scratch);
+    } else {
+        const n = try conn.read(scratch);
         if (n == 0) return error.EOF;
         var input: []const u8 = scratch[0..n];
         while (try decoder.next(&input)) |message| {
             if (!dispatch(ctx, message)) return error.Stopped;
         }
-        conn.noteFrameProgress(decoder.partial());
     }
+    conn.noteFrameProgress(decoder.partial());
 }
 
 /// Reads per readiness event before the event loop moves on to other

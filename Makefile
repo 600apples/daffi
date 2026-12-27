@@ -187,7 +187,7 @@ _release:
 	git add daffi/__about__.py
 	git commit -m "chore: release $(NEW_VERSION)"
 	git tag "$(NEW_VERSION)"
-	git push origin HEAD --follow-tags
+	git push --atomic origin HEAD "refs/tags/$(NEW_VERSION)"
 	@echo ""
 	@echo "  Released $(NEW_VERSION) — wheels.yml is now building on GitHub Actions."
 

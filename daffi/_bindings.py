@@ -179,6 +179,30 @@ def wait_message_from_client_store(
     return dfcore.waitMessageFromClientStore(uuid, timeout_ms, conn_num)
 
 
+def call_from_client(
+    data: Union[str, bytes],
+    serde: SerdeFormat,
+    is_bytes: bool,
+    receiver: str,
+    func_name: str,
+    timeout_ms: int,
+    conn_num: int,
+) -> Tuple[int, str, Union[Tuple[Union[bytes, str], int, int], str, None]]:
+    """Send a request and wait up to *timeout_ms* for its response.
+
+    One native call that releases the GIL once, instead of
+    :func:`send_message_from_client` then :func:`wait_message_from_client_store`.
+
+    Returns:
+        ``(uuid, found_receiver, outcome)``; *outcome* is what
+        :func:`wait_message_from_client_store` returns.  After ``None``
+        (timeout) keep waiting for *uuid*, or expire it.
+    """
+    return dfcore.callFromClient(
+        data, serde, is_bytes, receiver, func_name, timeout_ms, conn_num
+    )
+
+
 def expire_message(uuid: int, conn_num: int) -> None:
     """Stop waiting for *uuid*: a response that arrives later is dropped."""
     dfcore.expireMessage(uuid, conn_num)

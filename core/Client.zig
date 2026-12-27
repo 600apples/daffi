@@ -82,6 +82,9 @@ const ClientEntry = struct {
         thread: std.Thread,
         source: *ClientSource,
     } = .none,
+    /// Threads model: the frame being received.  Belongs to whoever holds the
+    /// read turn (see `ClientMessageStore.reading`).
+    decoder: if (is_wasm) void else serde.FrameDecoder,
     alloc: Allocator,
 
     /// Resolve a handle received from Python and hold the entry until
@@ -166,6 +169,7 @@ const ClientEntry = struct {
         self.users_mutex.unlock();
         log.debug("[{s}] destroy: freeing connection", .{self.client_handler.app_name});
         self.connection.destroy();
+        self.decoder.deinit();
         // Drain queued Messages first.  The freelist is refcounted: any
         // Message still held past this (CFFI pop before taskTuple) keeps it
         // alive until Message.deinit.
@@ -174,21 +178,62 @@ const ClientEntry = struct {
         self.alloc.destroy(self);
     }
 
-    /// Threads model: receive until the connection ends.
+    /// Threads model: receive until the connection ends, leaving the socket
+    /// to callers that read their own responses.
     fn messageDispatcherClientEntry(self: *ClientEntry) void {
         log.debug("[{s}] dispatcher started", .{self.client_handler.app_name});
         const msg_handler = self.client_handler.handler();
-        const Ctx = struct {
+        self.receive(msg_handler) catch |e| if (e != error.Stopped) self.connectionEnded(msg_handler, e);
+        self.finishReceiving(msg_handler);
+    }
+
+    fn receive(self: *ClientEntry, msg_handler: anytype) !void {
+        const msg_store = &self.client_handler.msg_store;
+        const ctx = DispatchCtx(@TypeOf(msg_handler)){ .entry = self, .handler = msg_handler };
+        var scratch: [serde.recv_scratch_len]u8 = undefined;
+        while (true) {
+            try msg_store.takeReceiverTurn();
+            serde.receiveOnce(&self.decoder, self.connection, &scratch, &ctx, @TypeOf(ctx).dispatch) catch |err| {
+                msg_store.giveReceiverTurn(err);
+                return err;
+            };
+            msg_store.giveReceiverTurn(null);
+        }
+    }
+
+    fn DispatchCtx(comptime Handler: type) type {
+        return struct {
             entry: *ClientEntry,
-            handler: @TypeOf(msg_handler),
+            handler: Handler,
             fn dispatch(ctx: *const @This(), message: *Message) bool {
                 return ctx.entry.dispatch(ctx.handler, message);
             }
         };
-        const ctx = Ctx{ .entry = self, .handler = msg_handler };
-        const err = serde.receiveLoop(self.alloc, self.msgpool.freelist, self.connection, &ctx, Ctx.dispatch);
-        err catch |e| if (e != error.Stopped) self.connectionEnded(msg_handler, e);
-        self.finishReceiving(msg_handler);
+    }
+
+    /// `ClientMessageStore.Reader` of a caller waiting for its response.
+    fn readForCaller(ptr: *anyopaque, timeout_ms: u32) ?anyerror {
+        const self: *ClientEntry = @ptrCast(@alignCast(ptr));
+        const net = @import("network/posix_net.zig");
+        if (!net.waitFd(self.connection.handle(), net.WAIT_READ, @intCast(@min(timeout_ms, std.math.maxInt(c_int))))) return null;
+        const msg_handler = self.client_handler.handler();
+        const ctx = DispatchCtx(@TypeOf(msg_handler)){ .entry = self, .handler = msg_handler };
+        var scratch: [serde.recv_scratch_len]u8 = undefined;
+        return switch (serde.drainReadable(&self.decoder, self.connection, &scratch, &ctx, @TypeOf(ctx).dispatch)) {
+            .keep => null,
+            .stopped => error.Stopped,
+            .failed => |err| err,
+        };
+    }
+
+    fn waitClientEntry(self: *ClientEntry, uuid: u16, timeout_ms: u32) WaitOutcome {
+        const reader: ?ClientMessageStore.Reader = if (is_wasm) null else .{ .ctx = self, .read = readForCaller };
+        const result = self.client_handler.msg_store.wait(uuid, timeout_ms, reader) catch return .timeout;
+        return switch (result) {
+            .message => |m| .{ .message = m },
+            .timeout => .timeout,
+            .closed => if (self.client_handler.evicted.load(.acquire)) .evicted else .disconnected,
+        };
     }
 
     /// Run the handler for one received message.  Returns false when the
@@ -390,8 +435,17 @@ pub fn init(allocator: std.mem.Allocator, app_name: []const u8, config: ClientCo
     }
     const cl_entry = try allocator.create(ClientEntry);
     errdefer allocator.destroy(cl_entry);
-    cl_entry.* = ClientEntry{ .connection = conn, .msgpool = msgpool, .client_handler = client_handler, .alloc = allocator };
+    cl_entry.* = ClientEntry{
+        .connection = conn,
+        .msgpool = msgpool,
+        .client_handler = client_handler,
+        .decoder = if (is_wasm) {} else .initPooled(allocator, msgpool.freelist),
+        .alloc = allocator,
+    };
+    errdefer if (!is_wasm) cl_entry.decoder.deinit();
     if (!is_wasm) {
+        // TLS stays with the receiver: a TLS read may have to write first.
+        client_handler.msg_store.direct_allowed = runtime.model() == .threads and !config.tls;
         cl_entry.receiver = switch (runtime.model()) {
             .threads => .{ .thread = try std.Thread.spawn(.{ .stack_size = misc.thread_stack_size }, ClientEntry.messageDispatcherClientEntry, .{cl_entry}) },
             .evented => .{ .source = try ClientSource.start(cl_entry) },
@@ -481,12 +535,21 @@ pub const WaitOutcome = union(enum) {
 pub fn waitMessage(uuid: u16, timeout_ms: u32, conn_num: usize) WaitOutcome {
     const entry = ClientEntry.acquire(conn_num, .any) catch return .disconnected;
     defer entry.release();
-    const result = entry.client_handler.msg_store.wait(uuid, timeout_ms) catch return .timeout;
-    return switch (result) {
-        .message => |m| .{ .message = m },
-        .timeout => .timeout,
-        .closed => if (entry.client_handler.evicted.load(.acquire)) .evicted else .disconnected,
-    };
+    return entry.waitClientEntry(uuid, timeout_ms);
+}
+
+pub const CallResult = struct {
+    /// `receiver` is a copy the caller frees with the C allocator.
+    ident: MessageIdentifier,
+    outcome: WaitOutcome,
+};
+
+/// `sendMessage` of a request, then `waitMessage` for its response.
+pub fn call(data: []const u8, decoder: MessageDecoder, is_bytes: bool, receiver: []const u8, func_name: []const u8, timeout_ms: u32, conn_num: usize) !CallResult {
+    const entry = try ClientEntry.acquire(conn_num, .live);
+    defer entry.release();
+    const ident = try entry.sendMessageClientEntry(data, 0, .REQUEST, decoder, is_bytes, true, receiver, func_name);
+    return .{ .ident = ident, .outcome = entry.waitClientEntry(ident.uuid, timeout_ms) };
 }
 
 /// The caller stopped waiting for `uuid`: a response that arrives later is
