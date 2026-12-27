@@ -41,7 +41,7 @@ and distributed communication through a Router.
 
 In a direct connection, a Client communicates with a Service.
 
-![Direct communication](docs/images/direct_communication.png)
+![Direct communication](https://raw.githubusercontent.com/600apples/daffi/main/docs/images/direct_communication.png)
 
 - The Service exposes callbacks.
 - The Client invokes those callbacks remotely.
@@ -50,7 +50,7 @@ In a direct connection, a Client communicates with a Service.
 
 A Router enables multiple Clients to participate in a shared communication network.
 
-![Distributed communication](docs/images/distributed_worker_arch.png)
+![Distributed communication](https://raw.githubusercontent.com/600apples/daffi/main/docs/images/distributed_worker_arch.png)
 
 - Workers expose callbacks through their Client connections.
 - Callers invoke remote functions through the Router.

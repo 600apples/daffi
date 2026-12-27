@@ -38,6 +38,41 @@ response_fd: i32 = -1,
     /// to clear it, so each burst is one write to `response_fd`.
     armed: bool = false,
 
+// Who reads the socket.  Exactly one thread at a time holds `reading`: the
+// client's receiver thread, or a caller in `wait` that reads its own response
+// (`direct`), which saves waking one thread from another on every call.
+// All guarded by `mutex`.
+
+/// This connection may be read by callers (set once, before it is used).
+direct_allowed: bool = false,
+/// Callers read for themselves.  Only when the peer is a Service: it sends
+/// nothing unasked but lifecycle notices, so nobody has to watch the socket
+/// between two calls.
+direct: bool = false,
+reading: bool = false,
+/// Callers in `wait` whose response has not arrived.
+blocked: usize = 0,
+/// Why a caller's read ended the connection; the receiver thread takes it
+/// from here and does the teardown.
+read_failure: ?anyerror = null,
+/// Last time a call was waited for.  The receiver thread takes the socket
+/// back once this is `receiver_idle_ms` old.
+last_call_ms: i64 = 0,
+receiver_cond: Condition = .{},
+/// The receiver thread sleeps until a caller stops reading.
+receiver_parked: bool = false,
+
+/// How long the socket may go unwatched after a call.  A disconnect in that
+/// time is noticed this much later.
+pub const receiver_idle_ms: i64 = 5;
+
+/// Reads the socket once, for at most `timeout_ms`, and dispatches what came.
+/// Returns the reason when the connection is over.
+pub const Reader = struct {
+    ctx: *anyopaque,
+    read: *const fn (ctx: *anyopaque, timeout_ms: u32) ?anyerror,
+};
+
 const Waiter = struct {
     cond: Condition = .{},
     msg: ?*Message = null,
@@ -95,6 +130,7 @@ pub fn insert(self: *ClientMessageStore, msg: *Message) !InsertResult {
     if (self.waiters.get(uuid)) |waiter| {
         if (waiter.msg != null) return error.StoreFull;
         waiter.msg = msg;
+        self.blocked -= 1;
         waiter.cond.signal();
         _ = self.pending.remove(uuid);
         return .delivered;
@@ -170,7 +206,9 @@ pub fn fetch(self: *ClientMessageStore, uuid: u16) ?*Message {
 
 /// Block until the response for `uuid` arrives, `timeout_ms` passes, or the
 /// connection closes.  A response that arrived earlier is returned at once.
-pub fn wait(self: *ClientMessageStore, uuid: u16, timeout_ms: u32) !WaitResult {
+/// With `reader` the only waiting caller of a `direct` connection reads the
+/// socket itself; with several, the receiver thread serves them all.
+pub fn wait(self: *ClientMessageStore, uuid: u16, timeout_ms: u32, reader: ?Reader) !WaitResult {
     self.mutex.lock();
     defer self.mutex.unlock();
     if (self.map.fetchRemove(uuid)) |kv| {
@@ -200,14 +238,77 @@ pub fn wait(self: *ClientMessageStore, uuid: u16, timeout_ms: u32) !WaitResult {
             self.mutex.lock();
         }
     };
-    defer _ = self.waiters.remove(uuid);
+    self.blocked += 1;
+    self.last_call_ms = deadline - timeout_ms;
+    defer {
+        _ = self.waiters.remove(uuid);
+        if (waiter.msg == null) self.blocked -= 1;
+        // Whoever still waits needs a reader, and a parked receiver thread
+        // has to start watching for the end of the calls.
+        if (!self.reading and (self.blocked > 0 or self.receiver_parked)) self.receiver_cond.signal();
+    }
     while (waiter.msg == null and !self.closed and !waiter.expired) {
         const now = misc.monotonicMs();
         if (now >= deadline) break;
-        _ = waiter.cond.timedWait(&self.mutex, @intCast(deadline - now));
+        const left: u32 = @intCast(deadline - now);
+        if (reader != null and self.mayReadDirectly() and !self.reading and self.blocked == 1 and self.read_failure == null) {
+            self.reading = true;
+            self.mutex.unlock();
+            const failure = reader.?.read(reader.?.ctx, left);
+            self.mutex.lock();
+            self.reading = false;
+            self.last_call_ms = misc.monotonicMs();
+            if (failure) |err| self.read_failure = err;
+            // Several callers wait now: from here the receiver reads for them.
+            if (failure != null or self.blocked > 1) self.receiver_cond.signal();
+            continue;
+        }
+        _ = waiter.cond.timedWait(&self.mutex, left);
     }
     if (waiter.msg) |msg| return .{ .message = msg };
     return if (self.closed) .closed else .timeout;
+}
+
+/// An asyncio client parks its responses, so nobody would be in `wait`.
+fn mayReadDirectly(self: *const ClientMessageStore) bool {
+    return self.direct and self.response_fd < 0;
+}
+
+/// The peer turned out to be a Service (or not).
+pub fn setDirect(self: *ClientMessageStore, peer_is_service: bool) void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    self.direct = self.direct_allowed and peer_is_service;
+}
+
+/// Receiver thread: wait until it is this thread's turn to read, and take it.
+/// Fails when the connection is over.
+pub fn takeReceiverTurn(self: *ClientMessageStore) !void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    while (true) {
+        if (self.read_failure) |err| return err;
+        if (self.closed) return error.EOF;
+        if (self.reading) {
+            self.receiver_parked = true;
+            self.receiver_cond.wait(&self.mutex);
+            self.receiver_parked = false;
+            continue;
+        }
+        if (!self.mayReadDirectly() or self.blocked > 0) break;
+        const quiet = misc.monotonicMs() - self.last_call_ms;
+        if (quiet >= receiver_idle_ms) break;
+        _ = self.receiver_cond.timedWait(&self.mutex, @intCast(receiver_idle_ms - quiet));
+    }
+    self.reading = true;
+}
+
+/// `failure` ends the connection: no caller may read what is left of it.
+pub fn giveReceiverTurn(self: *ClientMessageStore, failure: ?anyerror) void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    self.reading = false;
+    if (failure) |err| self.read_failure = err;
 }
 
 /// Wake every waiter: no further response can arrive.
@@ -215,6 +316,7 @@ pub fn close(self: *ClientMessageStore) void {
     self.mutex.lock();
     defer self.mutex.unlock();
     self.closed = true;
+    self.receiver_cond.signal();
     var it = self.waiters.valueIterator();
     while (it.next()) |waiter| waiter.*.cond.signal();
 }
@@ -391,4 +493,189 @@ test "drainParked names every parked uuid once and coalesces wakeups" {
     try s.drainParked(&uuids, std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), uuids.items.len);
     s.fetch(12).?.deinit();
+}
+
+/// Stands in for the socket: `read` delivers the queued responses, or fails.
+const TestSocket = struct {
+    store: *ClientMessageStore,
+    replies: []const u16 = &.{},
+    failure: ?anyerror = null,
+    reads: std.atomic.Value(u32) = .init(0),
+    /// `read` does not return before this is set.
+    gate: ?*misc.Event = null,
+
+    fn read(ptr: *anyopaque, _: u32) ?anyerror {
+        const self: *TestSocket = @ptrCast(@alignCast(ptr));
+        _ = self.reads.fetchAdd(1, .acq_rel);
+        if (self.gate) |g| g.wait();
+        if (self.failure) |err| return err;
+        for (self.replies) |uuid| {
+            const msg = testResponse(uuid, "1") catch unreachable;
+            _ = self.store.insert(msg) catch msg.deinit();
+        }
+        return null;
+    }
+
+    fn reader(self: *TestSocket) Reader {
+        return .{ .ctx = self, .read = read };
+    }
+};
+
+fn testDirectStore() ClientMessageStore {
+    var s = ClientMessageStore.init(std.testing.allocator);
+    s.direct_allowed = true;
+    s.setDirect(true);
+    return s;
+}
+
+test "a lone caller reads its own response, and only from a Service" {
+    if (comptime is_wasm) return;
+    var s = testDirectStore();
+    defer s.deinit();
+    var sock = TestSocket{ .store = &s, .replies = &.{1} };
+
+    try std.testing.expect(try s.claim(1, false));
+    (try s.wait(1, 1000, sock.reader())).message.deinit();
+    try std.testing.expectEqual(@as(u32, 1), sock.reads.load(.acquire));
+    try std.testing.expect(!s.reading);
+    try std.testing.expectEqual(@as(usize, 0), s.blocked);
+
+    // A router may send at any time: its socket stays with the receiver.
+    s.setDirect(false);
+    try std.testing.expect(try s.claim(1, false));
+    try std.testing.expect(try s.wait(1, 5, sock.reader()) == .timeout);
+    try std.testing.expectEqual(@as(u32, 1), sock.reads.load(.acquire));
+}
+
+test "the receiver serves callers left without a reader" {
+    if (comptime is_wasm) return;
+    var s = testDirectStore();
+    defer s.deinit();
+    try std.testing.expect(try s.claim(1, false));
+    try std.testing.expect(try s.claim(2, false));
+
+    var gate = misc.Event{};
+    var sock = TestSocket{ .store = &s, .replies = &.{1}, .gate = &gate };
+    const Caller = struct {
+        fn run(store: *ClientMessageStore, uuid: u16, r: Reader, ok: *bool) void {
+            const got = store.wait(uuid, 10_000, r) catch return;
+            if (got == .message) {
+                got.message.deinit();
+                ok.* = true;
+            }
+        }
+    };
+    var ok = [_]bool{ false, false };
+    const first = try std.Thread.spawn(.{}, Caller.run, .{ &s, 1, sock.reader(), &ok[0] });
+    while (sock.reads.load(.acquire) == 0) std.Thread.yield() catch {};
+    const second = try std.Thread.spawn(.{}, Caller.run, .{ &s, 2, sock.reader(), &ok[1] });
+    while (true) {
+        s.mutex.lock();
+        const n = s.blocked;
+        s.mutex.unlock();
+        if (n == 2) break;
+        std.Thread.yield() catch {};
+    }
+    // The first caller gets its response and leaves; the second still waits.
+    gate.set();
+    first.join();
+    try s.takeReceiverTurn();
+    const msg = try testResponse(2, "1");
+    try std.testing.expectEqual(InsertResult.delivered, try s.insert(msg));
+    s.giveReceiverTurn(null);
+    second.join();
+    try std.testing.expect(ok[0] and ok[1]);
+    try std.testing.expectEqual(@as(u32, 1), sock.reads.load(.acquire));
+}
+
+test "a caller that finds the connection dead hands it to the receiver" {
+    if (comptime is_wasm) return;
+    var s = testDirectStore();
+    defer s.deinit();
+    try std.testing.expect(try s.claim(1, false));
+    var sock = TestSocket{ .store = &s, .failure = error.EOF };
+    const Receiver = struct {
+        fn run(store: *ClientMessageStore, got: *?anyerror) void {
+            store.takeReceiverTurn() catch |err| {
+                got.* = err;
+                store.close(); // what `finishReceiving` does
+                return;
+            };
+            store.giveReceiverTurn(null);
+        }
+    };
+    // Recent call: the receiver leaves the socket alone until told otherwise.
+    s.last_call_ms = misc.monotonicMs() + 60_000;
+    var got: ?anyerror = null;
+    const receiver = try std.Thread.spawn(.{}, Receiver.run, .{ &s, &got });
+    try std.testing.expect(try s.wait(1, 10_000, sock.reader()) == .closed);
+    receiver.join();
+    try std.testing.expectEqual(@as(?anyerror, error.EOF), got);
+}
+
+test "a parked receiver takes over when a caller's read leaves several waiting" {
+    if (comptime is_wasm) return;
+    var s = testDirectStore();
+    defer s.deinit();
+    var gate = misc.Event{};
+    // The read brings nothing for either caller.
+    var sock = TestSocket{ .store = &s, .gate = &gate };
+    const Caller = struct {
+        fn run(store: *ClientMessageStore, uuid: u16, r: Reader, ok: *bool) void {
+            const got = store.wait(uuid, 10_000, r) catch return;
+            if (got == .message) {
+                got.message.deinit();
+                ok.* = true;
+            }
+        }
+    };
+    const Receiver = struct {
+        fn run(store: *ClientMessageStore) void {
+            store.takeReceiverTurn() catch return;
+            for ([_]u16{ 1, 2 }) |uuid| {
+                const msg = testResponse(uuid, "1") catch unreachable;
+                _ = store.insert(msg) catch msg.deinit();
+            }
+            store.giveReceiverTurn(null);
+        }
+    };
+    const until = struct {
+        fn until(store: *ClientMessageStore, blocked: usize, parked: bool) void {
+            while (true) {
+                store.mutex.lock();
+                const done = store.blocked == blocked and store.receiver_parked == parked;
+                store.mutex.unlock();
+                if (done) return;
+                std.Thread.yield() catch {};
+            }
+        }
+    }.until;
+    try std.testing.expect(try s.claim(1, false));
+    try std.testing.expect(try s.claim(2, false));
+    var ok = [_]bool{ false, false };
+    const started = misc.monotonicMs();
+    const first = try std.Thread.spawn(.{}, Caller.run, .{ &s, 1, sock.reader(), &ok[0] });
+    while (sock.reads.load(.acquire) == 0) std.Thread.yield() catch {};
+    const receiver = try std.Thread.spawn(.{}, Receiver.run, .{&s});
+    until(&s, 1, true);
+    const second = try std.Thread.spawn(.{}, Caller.run, .{ &s, 2, sock.reader(), &ok[1] });
+    until(&s, 2, true);
+    gate.set();
+    first.join();
+    second.join();
+    receiver.join();
+    try std.testing.expect(ok[0] and ok[1]);
+    try std.testing.expect(misc.monotonicMs() - started < 5_000);
+}
+
+test "no caller reads after the receiver's read failed" {
+    if (comptime is_wasm) return;
+    var s = testDirectStore();
+    defer s.deinit();
+    var sock = TestSocket{ .store = &s, .replies = &.{1} };
+    try std.testing.expect(try s.claim(1, false));
+    try s.takeReceiverTurn();
+    s.giveReceiverTurn(error.EOF);
+    try std.testing.expect(try s.wait(1, 5, sock.reader()) == .timeout);
+    try std.testing.expectEqual(@as(u32, 0), sock.reads.load(.acquire));
 }

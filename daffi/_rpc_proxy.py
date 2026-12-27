@@ -39,6 +39,7 @@ from daffi.exceptions import (
 from daffi.utils.misc import iterable
 from daffi.registry._executor_registry import EXECUTOR_REGISTRY
 from daffi._bindings import (
+    call_from_client,
     send_message_from_client,
     wait_message_from_client_store,
     expire_message,
@@ -337,17 +338,16 @@ class RpcProxy:
         """Send a blocking RPC call and return the deserialised result."""
         conn_num = self.conn.client._conn_num
         data, is_bytes = Serializer.serialize(self.serde, *args, **kwargs)
+        hand_off_polling()
+        started = time.monotonic()
+        wait = RpcResult.wait_step()
+        if self.timeout > 0:
+            wait = min(wait, self.timeout)
+        wait_ms = math.ceil(wait * 1000)
         try:
-            uuid, ts, found_receiver = self._to.send(
-                lambda receiver: send_message_from_client(
-                    data=data,
-                    flag=MessageFlag.REQUEST,
-                    serde=self.serde,
-                    receiver=receiver,
-                    func_name=func_name,
-                    return_result=True,
-                    conn_num=conn_num,
-                    is_bytes=is_bytes,
+            uuid, found_receiver, res = self._to.send(
+                lambda receiver: call_from_client(
+                    data, self.serde, is_bytes, receiver, func_name, wait_ms, conn_num
                 )
             )
         except (SystemError, ValueError):
@@ -356,25 +356,23 @@ class RpcProxy:
                 f"Unable to proceed with {label}: {{}}", TransmissionFailure, conn_num
             ):
                 raise
-        if not found_receiver:
-            members = (
-                ""
-                if not (_members := get_available_members(conn_num))
-                else f"\nAvailable receivers: {_members}"
-            )
-            raise TransmissionFailure(
-                f"No receivers found for rpc call(fn: {func_name!r})." + members
-            )
-        found_receivers = {found_receiver}
-        data, flag, serde = RpcResult(
-            conn_num=conn_num,
-            uuid=uuid,
-            ts=ts,
-            timeout=self.timeout,
-            receivers=found_receivers,
-            proxy=self,
-            serde=self.serde,
-        ).result()
+        if res is None:
+            # Not answered within the first wait: keep waiting, watching the
+            # deadline and the receiver.
+            data, _, serde = RpcResult(
+                conn_num=conn_num,
+                uuid=uuid,
+                ts=0,
+                timeout=self.timeout,
+                receivers={found_receiver},
+                proxy=self,
+                serde=self.serde,
+                started=started,
+            ).result()
+        elif isinstance(res, str):
+            raise connection_lost_error(res == "evicted", self.conn.client.app_name)
+        else:
+            data, _, serde = unpack_response(res, self.serde)
         return Serializer.unpack_result(serde, data)
 
     def _process_nowait(self, func_name: str, *args, **kwargs):
@@ -498,6 +496,7 @@ class RpcResult:
         receivers: Optional[set] = None,
         proxy: Optional[RpcProxy] = None,
         serde: Optional[int] = None,
+        started: Optional[float] = None,
     ):
         self.conn_num = conn_num
         self.uuid = uuid
@@ -506,7 +505,14 @@ class RpcResult:
         self.receivers = receivers
         self.proxy = proxy
         self.serde = serde
-        self._started = time.monotonic()
+        self._started = time.monotonic() if started is None else started
+
+    @classmethod
+    def wait_step(cls) -> float:
+        """Longest native wait, in seconds, for the calling thread."""
+        if threading.current_thread() is threading.main_thread():
+            return cls._MAIN_THREAD_SLICE
+        return cls._LIVENESS_INTERVAL
 
     def result(self) -> Tuple[bytes, int, int]:
         """Block until the response arrives and return ``(data, flag, serde)``.
@@ -522,13 +528,8 @@ class RpcResult:
             CallTimeout: If *timeout* seconds elapse with no response.
         """
         deadline = self._started + self.timeout if self.timeout > 0 else None
-        current = threading.current_thread()
         hand_off_polling()
-        step = (
-            self._MAIN_THREAD_SLICE
-            if current is threading.main_thread()
-            else self._LIVENESS_INTERVAL
-        )
+        step = self.wait_step()
         check_at = self._started + self._LIVENESS_INTERVAL
         try:
             while True:

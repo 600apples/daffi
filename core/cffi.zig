@@ -19,6 +19,7 @@ pub const setRuntime         = @import("cffi/client.zig").setRuntime;
 pub const startClient               = @import("cffi/client.zig").startClient;
 pub const stopClient                = @import("cffi/client.zig").stopClient;
 pub const sendMessageFromClient     = @import("cffi/client.zig").sendMessageFromClient;
+pub const callFromClient            = @import("cffi/client.zig").callFromClient;
 pub const sendHandshakeFromClient   = @import("cffi/client.zig").sendHandshakeFromClient;
 pub const getAvailableMembers       = @import("cffi/client.zig").getAvailableMembers;
 pub const missingMembers            = @import("cffi/client.zig").missingMembers;

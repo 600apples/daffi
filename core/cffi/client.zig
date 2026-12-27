@@ -269,12 +269,57 @@ pub fn waitMessageFromClientStore(_: [*c]PyObject, args: [*c]PyObject) callconv(
     const py_state = py.PyEval_SaveThread();
     const outcome = Client.waitMessage(@truncate(uuid), timeout_ms, conn_num);
     py.PyEval_RestoreThread(py_state);
+    return outcomeObject(outcome);
+}
+
+fn outcomeObject(outcome: Client.WaitOutcome) [*c]PyObject {
     return switch (outcome) {
         .message => |msg| responseTuple(msg),
         .timeout => Py_BuildValue(""),
         .disconnected => reasonString("disconnected"),
         .evicted => reasonString("evicted"),
     };
+}
+
+/// Send a request and wait up to timeout_ms for its response, releasing the
+/// GIL once for both: with many calling threads, each time it is given up it
+/// has to be queued for again.  Returns (uuid, found_receiver, outcome) with
+/// the outcome of `waitMessageFromClientStore`.  Raises ValueError when the
+/// request could not be sent.
+pub fn callFromClient(_: [*c]PyObject, args: [*c]PyObject) callconv(.c) [*c]PyObject {
+    var data: *PyObject = undefined;
+    var decoder: c_ushort = undefined;
+    var is_bytes: c_int = undefined;
+    var receiver: [*:0]u8 = undefined;
+    var func_name: [*:0]u8 = undefined;
+    var timeout_ms: c_uint = undefined;
+    var conn_num: c_ulong = undefined;
+    if (py.PyArg_ParseTuple(args, "OHpssIk", &data, &decoder, &is_bytes, &receiver, &func_name, &timeout_ms, &conn_num) == 0) return null;
+
+    var payload = bytesOf(data) orelse return null;
+    defer payload.deinit();
+    const pdecoder = std.enums.fromInt(MessageDecoder, decoder) orelse {
+        PyErr_SetString(py.PyExc_ValueError, "invalid message decoder");
+        return null;
+    };
+
+    // `data` and the argument strings stay alive because `args` holds them.
+    const py_state = py.PyEval_SaveThread();
+    const result = Client.call(payload.slice, pdecoder, is_bytes != 0, std.mem.span(receiver), std.mem.span(func_name), timeout_ms, conn_num);
+    py.PyEval_RestoreThread(py_state);
+    const done = result catch |err| {
+        PyErr_SetString(py.PyExc_ValueError, @errorName(err));
+        return null;
+    };
+    defer allocator.free(done.ident.receiver);
+    // Python learns the uuid only from the return value.  A signal handler
+    // that raises (Ctrl+C) before that would leave the request pending.
+    if (done.outcome == .timeout and py.PyErr_CheckSignals() != 0) {
+        Client.expireMessage(done.ident.uuid, conn_num) catch {};
+        return null;
+    }
+    const outcome = outcomeObject(done.outcome) orelse return null;
+    return Py_BuildValue("(Is#N)", @as(c_uint, done.ident.uuid), cPtr(done.ident.receiver), @as(py.Py_ssize_t, @intCast(done.ident.receiver.len)), outcome);
 }
 
 /// The caller stopped waiting for uuid; a response that arrives later is

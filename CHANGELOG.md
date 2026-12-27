@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## 4.0.1
+
+### Changed
+
+- **Faster `rpc()`:** a blocking call is now one native call, so the GIL is
+  released once for sending and waiting together instead of twice. This helps
+  most when many threads of one process make calls.
+- A thread that waits alone on a connection to a `Service` reads its response
+  from the socket itself, so no other thread has to be woken. This applies to
+  the `threads` runtime without TLS. A connection lost right after such a call
+  may be noticed up to 5 ms later.
+
 ## 4.0.0
 
 ### Breaking
