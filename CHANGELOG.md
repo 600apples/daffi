@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## 4.0.2
+
+### Fixed
+
+- **A `Service` could stop answering when its process also ran a `Client`.**
+  Servers and clients are numbered separately, but the poller they share since
+  4.0.0 told them apart by number only. With two or more services in one
+  process, a client could take over the entry of a service with the same
+  number, or remove it on `stop()`. Calls to that service then ended in
+  `CallTimeout` without the callback ever running, for any `workers=`.
+  `daffi.aio` was not affected.
+
 ## 4.0.1
 
 ### Changed
