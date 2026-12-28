@@ -67,8 +67,22 @@ except ImportError:
     pass
 
 
+# (is a server, conn_num).  The native layer numbers servers and clients
+# separately, so a Service and a Client of one process can hold the same
+# conn_num; the number alone does not identify a connection here.
+_ConnKey = tuple[bool, int]
+
+
+def _conn_key(connection) -> "_ConnKey | None":
+    """The dispatcher's key for *connection*; None without a native handle."""
+    conn_num = getattr(connection, "_conn_num", None)
+    if conn_num is None:
+        return None
+    return bool(connection.server_mode), conn_num
+
+
 class _ConnEntry(NamedTuple):
-    """All fd-related state for one registered connection, keyed by conn_num."""
+    """All fd-related state for one registered connection."""
 
     conn: Any
     wakeup: WakeupFd  # task-arrival channel (eventfd on Linux, pipe on macOS)
@@ -386,11 +400,11 @@ class TaskDispatcher:
         )
 
         self.stop_event = Event()
-        # conn_num → private callback pool (only when that connection asked
+        # _ConnKey → private callback pool (only when that connection asked
         # for 2 or more workers).
-        self._pools: dict[int, _Pool] = {}
-        # conn_num → _Plan, set while the connection is registered.
-        self._plans: dict[int, _Plan] = {}
+        self._pools: dict[_ConnKey, _Pool] = {}
+        # _ConnKey → _Plan, set while the connection is registered.
+        self._plans: dict[_ConnKey, _Plan] = {}
         # Poller thread — always a Thread; None until first start_for_connection.
         self._poller: "Thread | None" = None
         self._poller_lock = threading.Lock()
@@ -398,7 +412,7 @@ class TaskDispatcher:
         # lifecycle handlers).  Only then may another thread take over
         # polling without waiting for it.  Written under ``_poller_lock``.
         self._dispatching = False
-        # Set whenever ``_rfd_to_conn_num`` changes, so the poller only
+        # Set whenever ``_rfd_to_key`` changes, so the poller only
         # compares it with the selector after a change.
         self._fds_dirty = True
         # Peer events, run in arrival order on one thread of their own.
@@ -416,11 +430,11 @@ class TaskDispatcher:
         self._retired: list[tuple[int, Any]] = []
         self._poller_running = False
 
-        # conn_num → _ConnEntry  (all fd-related state for a connection)
-        self._conns: dict[int, _ConnEntry] = {}
-        # read_fd → conn_num  (covers both wakeup and lifecycle fds; used to
+        # _ConnKey → _ConnEntry  (all fd-related state for a connection)
+        self._conns: dict[_ConnKey, _ConnEntry] = {}
+        # read_fd → _ConnKey  (covers both wakeup and lifecycle fds; used to
         # route readable events back to the right _ConnEntry without scanning)
-        self._rfd_to_conn_num: dict[int, int] = {}
+        self._rfd_to_key: dict[int, _ConnKey] = {}
         # One selector for the life of the poller. Rebuilt only when an fd
         # disappears out from under a wait (see handle_task_queue).
         self._selector: selectors.BaseSelector | None = None
@@ -435,8 +449,8 @@ class TaskDispatcher:
         Idempotent. ``workers == 1`` leaves the connection inline on the poller.
         A later call does not add a second pool.
         """
-        conn_num = connection._conn_num
-        if conn_num in self._pools:
+        key = _conn_key(connection)
+        if key in self._pools:
             return
         n = _pool_size(connection)
         if n == 1:
@@ -448,25 +462,25 @@ class TaskDispatcher:
             thread = Thread(
                 target=self._worker_loop,
                 args=(pool,),
-                name=f"daffi-worker-{conn_num}-{i}",
+                name=f"daffi-worker-{connection._conn_num}-{i}",
                 daemon=True,
             )
             thread.start()
             pool.threads.append(thread)
-        self._pools[conn_num] = pool
+        self._pools[key] = pool
 
-    def _stop_connection_workers(self, conn_num) -> None:
-        """Close the private pool for *conn_num*, if it has one.
+    def _stop_connection_workers(self, key) -> None:
+        """Close the private pool of connection *key*, if it has one.
 
         Nothing waits for the workers: queued tasks are dropped, and a
         callback that is still running is abandoned with its reply.
         """
-        pool = self._pools.get(conn_num)
+        pool = self._pools.get(key)
         if pool is None:
             return
         with pool.lock:
             pool.closed = True
-            self._pools.pop(conn_num, None)
+            self._pools.pop(key, None)
             for _ in pool.threads:
                 pool.queue.put_nowait(None)
 
@@ -478,12 +492,12 @@ class TaskDispatcher:
         undefined on macOS, so while the poller runs it closes the fds
         itself (see :meth:`_retire`).
         """
-        conn_num = getattr(connection, "_conn_num", None)
+        key = _conn_key(connection)
         # This connection's callback threads stop with it. Other connections
         # keep theirs. The poller stays up while anyone is left.
-        if conn_num is not None:
-            self._stop_connection_workers(conn_num)
-            self._plans.pop(conn_num, None)
+        if key is not None:
+            self._stop_connection_workers(key)
+            self._plans.pop(key, None)
         # Deciding to stop and adding a connection share one lock, so a
         # connection added meanwhile either keeps this poller or starts a
         # new one; it is never left with a poller that is exiting.
@@ -493,8 +507,8 @@ class TaskDispatcher:
                 self.stop_event.set()
         # Wakeup first, then lifecycle: the native layer gives each fd up
         # before it is closed.
-        self._deregister_fds(conn_num)
-        self._close_lifecycle(conn_num)
+        self._deregister_fds(key)
+        self._close_lifecycle(key)
         self._control.signal()
 
     def _retire(self, fd: int, close) -> None:
@@ -531,36 +545,38 @@ class TaskDispatcher:
                 pass
         self._selector_fds.discard(fd)
 
-    def _deregister_fds(self, conn_num) -> None:
-        """Close the wakeup fd for *conn_num* and remove it from the reverse map.
+    def _deregister_fds(self, key) -> None:
+        """Close the wakeup fd of connection *key* and remove it from the reverse map.
 
         The native layer gives the fd up first, so it never writes to a
         closed (or reused) descriptor.  The lifecycle fd is left open here —
         it is closed by :meth:`_close_lifecycle` only after the poller has
         exited.
         """
-        if conn_num is None:
+        if key is None:
             return
-        entry = self._conns.get(conn_num)
+        entry = self._conns.get(key)
         if entry is not None:
-            set_request_fd(conn_num, -1, server_mode=bool(entry.conn.server_mode))
+            server_mode, conn_num = key
+            set_request_fd(conn_num, -1, server_mode=server_mode)
             fd = entry.wakeup.read_fd
-            self._rfd_to_conn_num.pop(fd, None)
+            self._rfd_to_key.pop(fd, None)
             self._fds_dirty = True
             self._retire(fd, entry.wakeup.close)
 
-    def _close_lifecycle(self, conn_num) -> None:
-        """Close the lifecycle fd and remove the entire entry for *conn_num*.
+    def _close_lifecycle(self, key) -> None:
+        """Close the lifecycle fd and remove the entire entry for *key*.
 
         The poller unregisters the fd before it is closed. After the poller
         has exited the close happens immediately.
         """
-        entry = self._conns.pop(conn_num, None)
+        entry = self._conns.pop(key, None)
         if entry is not None:
-            if entry.conn.server_mode is None:
+            server_mode, conn_num = key
+            if not server_mode:
                 set_lifecycle_fd(conn_num, -1)
             fd = entry.lifecycle.read_fd
-            self._rfd_to_conn_num.pop(fd, None)
+            self._rfd_to_key.pop(fd, None)
             self._fds_dirty = True
             self._retire(fd, entry.lifecycle.close)
 
@@ -573,8 +589,9 @@ class TaskDispatcher:
         assert connection._conn_num is not None
         self._start_connection_workers(connection)
 
-        conn_num: int = connection._conn_num
-        self._plans[conn_num] = self._plan(connection)
+        key = _conn_key(connection)
+        server_mode, conn_num = key
+        self._plans[key] = self._plan(connection)
 
         wakeup = WakeupFd()
         try:
@@ -586,13 +603,13 @@ class TaskDispatcher:
             wakeup.close()
             raise
 
-        self._conns[conn_num] = _ConnEntry(conn=connection, wakeup=wakeup, lifecycle=lc)
-        pool = self._pools.get(conn_num)
+        self._conns[key] = _ConnEntry(conn=connection, wakeup=wakeup, lifecycle=lc)
+        pool = self._pools.get(key)
         if pool is not None:
             with pool.lock:
                 pool.wakeup = wakeup
-        self._rfd_to_conn_num[wakeup.read_fd] = conn_num
-        self._rfd_to_conn_num[lc.read_fd] = conn_num
+        self._rfd_to_key[wakeup.read_fd] = key
+        self._rfd_to_key[lc.read_fd] = key
         self._fds_dirty = True
 
         # The connection is registered before the native layer gets the fd:
@@ -600,10 +617,8 @@ class TaskDispatcher:
         # drained and lost, and the queue signals only once.
         self._admit(connection)
 
-        set_request_fd(
-            conn_num, wakeup.write_fd, server_mode=bool(connection.server_mode)
-        )
-        if connection.server_mode is None:
+        set_request_fd(conn_num, wakeup.write_fd, server_mode=server_mode)
+        if not server_mode:
             set_lifecycle_fd(conn_num, lc.write_fd)
         # The poller may already be blocked in select. This wakes it so the
         # new fds are registered before the next wait.
@@ -612,7 +627,7 @@ class TaskDispatcher:
     def _plan(self, connection) -> _Plan:
         return _Plan(
             take=self.pollers[bool(connection.server_mode)],
-            pool=self._pools.get(connection._conn_num),
+            pool=self._pools.get(_conn_key(connection)),
             server_mode=bool(connection.server_mode),
             accepted=_accepted(connection),
             exposed=_exposed(connection),
@@ -690,7 +705,7 @@ class TaskDispatcher:
             # Still the poller here, so none of these descriptors can have
             # been closed yet: closing them is the poller's job.
             for conn in self._owed:
-                entry = self._conns.get(getattr(conn, "_conn_num", None))
+                entry = self._conns.get(_conn_key(conn))
                 if entry is not None:
                     entry.wakeup.signal()
             # If no thread can be started, this one stays the poller.
@@ -797,10 +812,10 @@ class TaskDispatcher:
                     # Handed off: what is left unread stays readable for
                     # the new poller.
                     return
-                conn_num = self._rfd_to_conn_num.get(rfd)
-                if conn_num is None:
+                key = self._rfd_to_key.get(rfd)
+                if key is None:
                     continue
-                entry = self._conns.get(conn_num)
+                entry = self._conns.get(key)
                 if entry is None:
                     continue
                 if rfd == entry.lifecycle.read_fd:
@@ -808,7 +823,7 @@ class TaskDispatcher:
                     if not reason:
                         continue
                     try:
-                        _handle_lifecycle_signal(entry.conn, conn_num, reason)
+                        _handle_lifecycle_signal(entry.conn, key[1], reason)
                     except Exception:
                         entry.conn.logger.exception("Lifecycle handling failed")
                 elif rfd == entry.wakeup.read_fd:
@@ -834,7 +849,7 @@ class TaskDispatcher:
         stops here; its successor was signalled to carry on.
         """
         conn_num = conn._conn_num
-        plan = self._plans.get(conn_num) or self._plan(conn)
+        plan = self._plans.get(_conn_key(conn)) or self._plan(conn)
         take, pool = plan.take, plan.pool
         while (
             conn in self.connections
@@ -910,7 +925,7 @@ class TaskDispatcher:
                 pool.queue.put(task_item)
 
     def _sync_selector(self) -> bool:
-        """Make the long-lived selector match ``_rfd_to_conn_num``.
+        """Make the long-lived selector match ``_rfd_to_key``.
 
         Returns whether at least one fd is registered.  Without a change to
         the map since the last call this costs nothing.
@@ -919,7 +934,7 @@ class TaskDispatcher:
             return bool(self._selector_fds)
         # Cleared before the map is read: a change made meanwhile sets it again.
         self._fds_dirty = False
-        current = set(self._rfd_to_conn_num)
+        current = set(self._rfd_to_key)
         current.add(self._control.read_fd)
         if self._selector is None:
             note_descriptors(1)

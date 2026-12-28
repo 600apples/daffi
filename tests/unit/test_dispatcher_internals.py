@@ -111,7 +111,7 @@ class TestSelectorSync:
                 reads.append(1)
                 return super().__iter__()
 
-        dispatcher._rfd_to_conn_num = _Counting()
+        dispatcher._rfd_to_key = _Counting()
         try:
             assert dispatcher._sync_selector()
             for _ in range(50):

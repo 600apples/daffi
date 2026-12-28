@@ -24,20 +24,20 @@ class _Node:
 
 
 def _stop_pools(dispatcher) -> None:
-    for conn_num in list(dispatcher._pools):
-        dispatcher._stop_connection_workers(conn_num)
+    for key in list(dispatcher._pools):
+        dispatcher._stop_connection_workers(key)
 
 
 class TestSyncTaskDispatcherWorkers:
     def test_workers_n_spawns_n_threads(self):
-        from daffi._task_dispatcher import TaskDispatcher
+        from daffi._task_dispatcher import TaskDispatcher, _conn_key
 
         n = 7
         dispatcher = TaskDispatcher()
         node = _Node(n, 1, conn_type="router")
         try:
             dispatcher._start_connection_workers(node)
-            pool = dispatcher._pools[node._conn_num]
+            pool = dispatcher._pools[_conn_key(node)]
             assert len(pool.threads) == n
             assert all(thread.is_alive() for thread in pool.threads)
         finally:
@@ -58,7 +58,7 @@ class TestSyncTaskDispatcherWorkers:
         assert dispatcher._pools == {}
 
     def test_each_connection_gets_its_own_pool(self):
-        from daffi._task_dispatcher import TaskDispatcher
+        from daffi._task_dispatcher import TaskDispatcher, _conn_key
 
         dispatcher = TaskDispatcher()
         first = _Node(2, 1, conn_type="router")
@@ -66,23 +66,39 @@ class TestSyncTaskDispatcherWorkers:
         try:
             dispatcher._start_connection_workers(first)
             dispatcher._start_connection_workers(second)
-            assert len(dispatcher._pools[1].threads) == 2
-            assert len(dispatcher._pools[2].threads) == 3
-            assert set(dispatcher._pools[1].threads).isdisjoint(
-                dispatcher._pools[2].threads
-            )
+            pools = [dispatcher._pools[_conn_key(n)] for n in (first, second)]
+            assert [len(pool.threads) for pool in pools] == [2, 3]
+            assert set(pools[0].threads).isdisjoint(pools[1].threads)
+        finally:
+            _stop_pools(dispatcher)
+
+    def test_a_service_and_a_client_with_one_handle_have_separate_pools(self):
+        """The native layer numbers servers and clients separately."""
+        from daffi._task_dispatcher import TaskDispatcher, _conn_key
+
+        dispatcher = TaskDispatcher()
+        service = _Node(2, 1)
+        service.server_mode = 1
+        client = _Node(3, 1, conn_type="router")
+        try:
+            dispatcher._start_connection_workers(service)
+            dispatcher._start_connection_workers(client)
+            assert len(dispatcher._pools[_conn_key(service)].threads) == 2
+            assert len(dispatcher._pools[_conn_key(client)].threads) == 3
+            dispatcher._stop_connection_workers(_conn_key(client))
+            assert list(dispatcher._pools) == [_conn_key(service)]
         finally:
             _stop_pools(dispatcher)
 
     def test_start_workers_is_idempotent(self):
-        from daffi._task_dispatcher import TaskDispatcher
+        from daffi._task_dispatcher import TaskDispatcher, _conn_key
 
         dispatcher = TaskDispatcher()
         node = _Node(3, 1, conn_type="router")
         try:
             dispatcher._start_connection_workers(node)
             dispatcher._start_connection_workers(node)
-            assert len(dispatcher._pools[node._conn_num].threads) == 3
+            assert len(dispatcher._pools[_conn_key(node)].threads) == 3
         finally:
             _stop_pools(dispatcher)
 
@@ -92,7 +108,7 @@ class TestSyncTaskDispatcherWorkers:
         applied and the backlog grew without limit in Python."""
         import threading
         from daffi import _task_dispatcher
-        from daffi._task_dispatcher import TaskDispatcher
+        from daffi._task_dispatcher import TaskDispatcher, _conn_key
         from daffi._bindings import MessageFlag
 
         n, total = 2, 100
@@ -125,7 +141,7 @@ class TestSyncTaskDispatcherWorkers:
         dispatcher.connections.add(node)
         try:
             dispatcher._start_connection_workers(node)
-            dispatcher._pools[1].wakeup = Wakeup()
+            dispatcher._pools[_conn_key(node)].wakeup = Wakeup()
             dispatcher._drain_tasks(node, me)
             assert len(native) >= total - 2 * n, "the poller took the whole backlog"
 

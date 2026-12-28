@@ -26,8 +26,8 @@ The Python side sees the browser as a regular daffi Client — no special config
 `app.wasm` is fetched automatically from the same CDN release — **you do not need to host or specify it yourself.**
 
 ```html
-<!-- daffi.js client library (pinned to release 4.0.1). MessagePack is built in. -->
-<script src="https://cdn.jsdelivr.net/gh/600apples/daffi@4.0.1/js-client/daffi.js"></script>
+<!-- daffi.js client library (pinned to release 4.0.2). MessagePack is built in. -->
+<script src="https://cdn.jsdelivr.net/gh/600apples/daffi@4.0.2/js-client/daffi.js"></script>
 ```
 
 ---
@@ -305,7 +305,7 @@ who can load the page can read it.
   <meta charset="UTF-8">
   <title>daffi demo</title>
   <!-- app.wasm is fetched automatically from the same CDN release -->
-  <script src="https://cdn.jsdelivr.net/gh/600apples/daffi@4.0.1/js-client/daffi.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/600apples/daffi@4.0.2/js-client/daffi.js"></script>
 </head>
 <body>
 <script>
