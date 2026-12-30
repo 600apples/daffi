@@ -9,7 +9,7 @@ TCP_NODELAY can be quantified before/after the fix.
 Layouts
 -------
 1. Direct  — Client → Service          (1 TCP hop)
-2. Router  — Client → Router → Worker  (2 TCP hops; Nagle on both legs)
+2. Router  — Client → Router → Service (2 TCP hops; Nagle on both legs)
 
 Payloads
 --------
@@ -52,6 +52,7 @@ if _PROJECT_ROOT not in sys.path:
 # ── constants ─────────────────────────────────────────────────────────────────
 
 HOST = "127.0.0.1"
+SERVICE = "latency"  # what clients call: conn.rpc(SERVICE)
 N = 3_000  # measured calls per (layout × payload) cell
 WARMUP = 100  # discarded calls before measurement
 TIMEOUT = 30
@@ -121,16 +122,15 @@ def _wait(port: int, timeout: float = 15.0) -> None:
 
 def _proc_service(runtime: str, port: int) -> None:
     _silence(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload: bytes) -> bytes:
         return payload
 
-    svc = Service(
-        app_name="lat-service", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), runtime=runtime)
     svc.join()
 
 
@@ -138,33 +138,30 @@ def _proc_router(runtime: str, port: int) -> None:
     _silence(runtime)
     from daffi import Router, TCPTransport
 
-    r = Router(
-        app_name="lat-router", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    r.start()
+    r = Router()
+    r.start(TCPTransport(HOST, port), runtime=runtime)
     r.join()
 
 
-def _proc_worker(runtime: str, port: int) -> None:
+def _proc_routed_service(runtime: str, port: int) -> None:
     _silence(runtime)
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
     import time as _t
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(payload: bytes) -> bytes:
         return payload
 
-    c = Client(
-        app_name="lat-worker", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    c.connect()
+    service.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
     try:
         while True:
             _t.sleep(1)
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        c.stop()
+        service.stop()
 
 
 # ── measurement ───────────────────────────────────────────────────────────────
@@ -224,13 +221,9 @@ def run_direct() -> dict[str, dict]:
     try:
         _wait(port)
         time.sleep(0.15)
-        client = Client(
-            app_name="lat-direct-caller",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
-        proxy = conn.rpc(timeout=TIMEOUT)
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+        proxy = conn.rpc(SERVICE, timeout=TIMEOUT)
         for label, payload in PAYLOADS:
             print(f"    direct  {label} … ", end="", flush=True)
             lats = _measure(proxy, payload)
@@ -256,7 +249,7 @@ def run_router() -> dict[str, dict]:
         daemon=True,
     )
     wproc = mp.Process(
-        target=_proc_worker,
+        target=_proc_routed_service,
         args=(
             active_runtime(),
             rport,
@@ -268,14 +261,10 @@ def run_router() -> dict[str, dict]:
     try:
         _wait(rport)
         wproc.start()
-        time.sleep(0.5)
-        client = Client(
-            app_name="lat-router-caller",
-            transport=TCPTransport(HOST, rport),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
-        proxy = conn.rpc(timeout=TIMEOUT)
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, rport), runtime=active_runtime())
+        conn.wait_for_services(SERVICE, timeout=30)
+        proxy = conn.rpc(SERVICE, timeout=TIMEOUT)
         for label, payload in PAYLOADS:
             print(f"    router  {label} … ", end="", flush=True)
             lats = _measure(proxy, payload)

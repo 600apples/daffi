@@ -1,5 +1,5 @@
 """
-Integration tests for services with many @callback functions.
+Integration tests for services that offer many functions.
 
 A single Service registers 10 named callbacks (cb_0 … cb_9); each one
 returns its own index.  Tests exercise:
@@ -23,7 +23,7 @@ from .conftest import (
     HOST,
     TIMEOUT,
     wait_for_port,
-    wait_for_members,
+    wait_for_services,
     silence_subprocess,
     quiet_kill,
 )
@@ -37,10 +37,10 @@ N_CALLBACKS = 10  # must match the number defined in _proc_service_many
 def _proc_service_many(runtime: str, port: int) -> None:
     """Start a Service that exposes cb_0 … cb_9, each returning its index."""
     silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    # Define each callback with a unique __name__ so the registry records it
-    # under the right key.  Using a factory avoids the late-binding closure trap.
+    # Define each callback with a unique __name__ so the service offers it
+    # under the right name.  Using a factory avoids the late-binding closure trap.
     def _make_cb(idx: int):
         def fn():
             return idx
@@ -49,12 +49,8 @@ def _proc_service_many(runtime: str, port: int) -> None:
         fn.__qualname__ = f"cb_{idx}"
         return fn
 
-    registered = [callback(_make_cb(i)) for i in range(N_CALLBACKS)]  # noqa: F841
-
-    svc = Service(
-        app_name="many-cb-svc", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    svc.start()
+    svc = Service("many", callbacks=[_make_cb(i) for i in range(N_CALLBACKS)])
+    svc.start(TCPTransport(HOST, port), runtime=runtime)
     svc.join()
 
 
@@ -64,31 +60,27 @@ def _proc_service_many(runtime: str, port: int) -> None:
 def _proc_service_args(runtime: str, port: int) -> None:
     """Service with callbacks that take and transform arguments."""
     silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service("args")
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    @callback
+    @svc.callback
     def multiply(a: int, b: int) -> int:
         return a * b
 
-    @callback
+    @svc.callback
     def concat(s1: str, s2: str) -> str:
         return s1 + s2
 
-    @callback
+    @svc.callback
     def sum_list(items: list) -> int:
         return sum(items)
 
-    svc = Service(
-        app_name="args-cb-svc",
-        workers=8,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), workers=8, runtime=runtime)
     svc.join()
 
 
@@ -107,7 +99,7 @@ def many_cb_service(free_port):
     )
     proc.start()
     wait_for_port(free_port)
-    wait_for_members(free_port, {"many-cb-svc"})
+    wait_for_services(free_port, "many")
     yield free_port
     quiet_kill(proc)
 
@@ -124,7 +116,7 @@ def args_cb_service(free_port):
     )
     proc.start()
     wait_for_port(free_port)
-    wait_for_members(free_port, {"args-cb-svc"})
+    wait_for_services(free_port, "args")
     yield free_port
     quiet_kill(proc)
 
@@ -135,19 +127,17 @@ def args_cb_service(free_port):
 class TestManyNamedCallbacks:
     """Sequential and concurrent invocations of cb_0 … cb_N-1."""
 
-    def _connect(self, port: int, name: str):
+    def _connect(self, port: int):
         from daffi import Client, TCPTransport
 
-        client = Client(
-            app_name=name, transport=TCPTransport(HOST, port), runtime=active_runtime()
-        )
-        conn = client.connect()
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
         return client, conn
 
     def test_each_callback_sequential(self, many_cb_service):
         """Call every callback once, verify each returns its own index."""
-        client, conn = self._connect(many_cb_service, "mc-seq")
-        proxy = conn.rpc(timeout=TIMEOUT)
+        client, conn = self._connect(many_cb_service)
+        proxy = conn.rpc("many", timeout=TIMEOUT)
         try:
             for i in range(N_CALLBACKS):
                 result = getattr(proxy, f"cb_{i}")()
@@ -157,8 +147,8 @@ class TestManyNamedCallbacks:
 
     def test_each_callback_repeated(self, many_cb_service):
         """Call each callback multiple times; results must be stable."""
-        client, conn = self._connect(many_cb_service, "mc-rep")
-        proxy = conn.rpc(timeout=TIMEOUT)
+        client, conn = self._connect(many_cb_service)
+        proxy = conn.rpc("many", timeout=TIMEOUT)
         try:
             for _ in range(5):
                 for i in range(N_CALLBACKS):
@@ -168,8 +158,8 @@ class TestManyNamedCallbacks:
 
     def test_concurrent_calls_same_connection(self, many_cb_service):
         """N threads share one connection, each fires one callback per thread."""
-        client, conn = self._connect(many_cb_service, "mc-conc-single")
-        proxy = conn.rpc(timeout=TIMEOUT)
+        client, conn = self._connect(many_cb_service)
+        proxy = conn.rpc("many", timeout=TIMEOUT)
         errors: list[Exception] = []
         lock = threading.Lock()
 
@@ -200,14 +190,10 @@ class TestManyNamedCallbacks:
         def _task(runtime: str, idx: int) -> None:
             from daffi import Client, TCPTransport
 
-            client = Client(
-                app_name=f"mc-sep-{idx}",
-                transport=TCPTransport(HOST, many_cb_service),
-                runtime=runtime,
-            )
-            conn = client.connect()
+            client = Client()
+            conn = client.connect(TCPTransport(HOST, many_cb_service), runtime=runtime)
             try:
-                result = getattr(conn.rpc(timeout=TIMEOUT), f"cb_{idx}")()
+                result = getattr(conn.rpc("many", timeout=TIMEOUT), f"cb_{idx}")()
                 with lock:
                     results[idx] = result
             except Exception as exc:
@@ -242,13 +228,9 @@ class TestManyNamedCallbacks:
         def _task(runtime: str, thread_id: int) -> None:
             from daffi import Client, TCPTransport
 
-            client = Client(
-                app_name=f"mc-intl-{thread_id}",
-                transport=TCPTransport(HOST, many_cb_service),
-                runtime=runtime,
-            )
-            conn = client.connect()
-            proxy = conn.rpc(timeout=TIMEOUT)
+            client = Client()
+            conn = client.connect(TCPTransport(HOST, many_cb_service), runtime=runtime)
+            proxy = conn.rpc("many", timeout=TIMEOUT)
             try:
                 for i in range(N_CALLBACKS):
                     result = getattr(proxy, f"cb_{i}")()
@@ -283,37 +265,35 @@ class TestManyNamedCallbacks:
 class TestCallbacksWithArguments:
     """Callbacks that take arguments and perform simple transformations."""
 
-    def _proxy(self, port: int, name: str):
+    def _proxy(self, port: int):
         from daffi import Client, TCPTransport
 
-        client = Client(
-            app_name=name, transport=TCPTransport(HOST, port), runtime=active_runtime()
-        )
-        conn = client.connect()
-        return client, conn.rpc(timeout=TIMEOUT)
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+        return client, conn.rpc("args", timeout=TIMEOUT)
 
     def test_multiply(self, args_cb_service):
-        client, proxy = self._proxy(args_cb_service, "args-mul")
+        client, proxy = self._proxy(args_cb_service)
         assert proxy.multiply(6, 7) == 42
         assert proxy.multiply(0, 999) == 0
         assert proxy.multiply(-3, 4) == -12
         client.stop()
 
     def test_concat(self, args_cb_service):
-        client, proxy = self._proxy(args_cb_service, "args-cat")
+        client, proxy = self._proxy(args_cb_service)
         assert proxy.concat("hello ", "world") == "hello world"
         assert proxy.concat("", "x") == "x"
         client.stop()
 
     def test_sum_list(self, args_cb_service):
-        client, proxy = self._proxy(args_cb_service, "args-sum")
+        client, proxy = self._proxy(args_cb_service)
         assert proxy.sum_list([1, 2, 3, 4, 5]) == 15
         assert proxy.sum_list([]) == 0
         assert proxy.sum_list(list(range(100))) == 4950
         client.stop()
 
     def test_echo_various_types(self, args_cb_service):
-        client, proxy = self._proxy(args_cb_service, "args-echo")
+        client, proxy = self._proxy(args_cb_service)
         for payload in [42, 3.14, "text", [1, 2], {"k": "v"}, None]:
             assert proxy.echo(payload) == payload
         client.stop()
@@ -326,13 +306,9 @@ class TestCallbacksWithArguments:
         def _task(runtime: str, tid: int) -> None:
             from daffi import Client, TCPTransport
 
-            client = Client(
-                app_name=f"args-conc-{tid}",
-                transport=TCPTransport(HOST, args_cb_service),
-                runtime=runtime,
-            )
-            conn = client.connect()
-            proxy = conn.rpc(timeout=TIMEOUT)
+            client = Client()
+            conn = client.connect(TCPTransport(HOST, args_cb_service), runtime=runtime)
+            proxy = conn.rpc("args", timeout=TIMEOUT)
             try:
                 assert proxy.multiply(tid, 2) == tid * 2
                 assert proxy.concat(str(tid), "!") == f"{tid}!"

@@ -10,10 +10,12 @@ Run first, then run 2_client.py.
 """
 
 import json
-from daffi import Service, callback, TCPTransport
+from daffi import Service, TCPTransport
+
+service = Service("messages")
 
 
-@callback
+@service.callback
 def echo_raw(payload: bytes) -> bytes:
     """Receive raw bytes, decode as UTF-8 JSON, print, and echo back."""
     data = json.loads(payload.decode("utf-8"))
@@ -25,7 +27,6 @@ def echo_raw(payload: bytes) -> bytes:
 
 
 if __name__ == "__main__":
-    svc = Service(app_name="opaque-service", transport=TCPTransport("0.0.0.0", 5006))
-    svc.start()
+    service.start(TCPTransport("0.0.0.0", 5006))
     print("Service running on 0.0.0.0:5006 — press Ctrl+C to stop.")
-    svc.join()
+    service.join()

@@ -29,12 +29,10 @@ async def main():
         f"status={order.status.value}"
     )
 
-    client = AsyncClient(
-        app_name="order-client", transport=TCPTransport("0.0.0.0", 5004)
-    )
-    conn = await client.connect()
+    client = AsyncClient(client_name="order-client", serde=SerdeFormat.PICKLE)
+    conn = await client.connect(TCPTransport("127.0.0.1", 5004))
 
-    rpc = conn.rpc(timeout=5, serde=SerdeFormat.PICKLE)
+    rpc = conn.rpc("orders", timeout=5)
     updated = await rpc.process_order(order)
 
     print(

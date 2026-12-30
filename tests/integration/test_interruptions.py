@@ -34,7 +34,7 @@ Scenarios
   2  Connect to dead service → InitializationError
   3  Service frozen (SIGSTOP) → TimeoutError within RPC timeout
   4  Service frozen then resumed (SIGCONT) → call eventually succeeds
-  5  One worker killed → cast() to remaining workers still succeeds
+  5  One copy of a service killed → broadcast() to the others still succeeds
   6  Big message (8 MiB) + frozen server → fails (ValueError/TimeoutError)
   7  Big message round-trip succeeds after service restart
   8  Disconnected raised immediately despite a huge RPC timeout
@@ -61,7 +61,9 @@ from .conftest import (
     HOST,
     TIMEOUT,
     wait_for_port,
-    wait_for_members,
+    proc_router,
+    wait_for_copies,
+    wait_for_services,
     silence_subprocess,
     quiet_kill,
 )
@@ -75,122 +77,98 @@ from daffi.exceptions import (
 # ── constants ──────────────────────────────────────────────────────────────────
 
 BIG_MSG_SIZE = 8 * 1024 * 1024  # 8 MiB — large enough to stress the buffer
-N_CAST_WORKERS = 4  # workers for cast / partial-result tests
+N_COPIES = 4  # copies of the service for broadcast / partial-result tests
 
 
 # ── subprocess targets (module-level so they are picklable) ───────────────────
 
 
-def _intr_service(runtime: str, port: int, name: str = "intr-svc") -> None:
+def _intr_service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service("intr")
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(app_name=name, transport=TCPTransport(HOST, port), runtime=runtime)
-    svc.start()
+    svc.start(TCPTransport(HOST, port), runtime=runtime)
     svc.join()
 
 
-def _intr_slow_service(runtime: str, port: int, name: str = "intr-slow-svc") -> None:
-    """Service whose only callback sleeps 60 s before replying — lets tests
+def _intr_slow_service(runtime: str, port: int) -> None:
+    """Service whose only method sleeps 60 s before replying — lets tests
     reliably kill it while a call is in-flight."""
     silence_subprocess(runtime)
-    import time as _t
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service("intr")
+
+    @svc.callback
     def slow_echo(payload):
-        _t.sleep(60)
+        time.sleep(60)
         return payload
 
-    svc = Service(app_name=name, transport=TCPTransport(HOST, port), runtime=runtime)
-    svc.start()
+    svc.start(TCPTransport(HOST, port), runtime=runtime)
     svc.join()
 
 
-def _intr_router(runtime: str, port: int, name: str = "intr-router") -> None:
+def _intr_routed_service(runtime: str, port: int) -> None:
+    """One copy of the service "intr" on a router.  ``pid`` tells the copies
+    apart."""
     silence_subprocess(runtime)
-    from daffi import Router, TCPTransport
+    from daffi import Service, TCPTransport
 
-    r = Router(app_name=name, transport=TCPTransport(HOST, port), runtime=runtime)
-    r.start()
-    r.join()
+    svc = Service("intr")
 
-
-def _intr_worker(runtime: str, port: int, name: str) -> None:
-    silence_subprocess(runtime)
-    import time as _t
-    from daffi import Client, callback, TCPTransport
-
-    @callback
+    @svc.callback
     def echo(payload):
         return payload
 
-    client = Client(app_name=name, transport=TCPTransport(HOST, port), runtime=runtime)
-    client.connect()
-    try:
-        while True:
-            _t.sleep(1)
-    except (KeyboardInterrupt, SystemExit):
-        pass
-    finally:
-        client.stop()
+    @svc.callback
+    def pid():
+        return os.getpid()
+
+    svc.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
+    svc.join()
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 
-def _start_slow_service(port: int, name: str = "intr-slow-svc") -> mp.Process:
-    p = mp.Process(
-        target=_intr_slow_service, args=(active_runtime(), port, name), daemon=True
-    )
+def _start(target, port: int) -> mp.Process:
+    p = mp.Process(target=target, args=(active_runtime(), port), daemon=True)
     p.start()
-    wait_for_port(port)
-    time.sleep(0.3)
     return p
 
 
-def _start_service(port: int, name: str = "intr-svc") -> mp.Process:
-    p = mp.Process(
-        target=_intr_service, args=(active_runtime(), port, name), daemon=True
-    )
-    p.start()
+def _start_service(port: int, target=_intr_service) -> mp.Process:
+    p = _start(target, port)
     wait_for_port(port)
-    # Small grace after the TCP listener opens so the child finishes daffi
-    # import + callback registration before the caller's first rpc(). 0.3 s
-    # is comfortable under spawn on macOS.
-    time.sleep(0.3)
+    wait_for_services(port, "intr")
     return p
 
 
-def _start_router(port: int, name: str = "intr-router") -> mp.Process:
-    p = mp.Process(
-        target=_intr_router, args=(active_runtime(), port, name), daemon=True
-    )
-    p.start()
+def _start_router(port: int) -> mp.Process:
+    p = _start(proc_router, port)
     wait_for_port(port)
     return p
 
 
-def _start_worker(port: int, name: str) -> mp.Process:
-    p = mp.Process(
-        target=_intr_worker, args=(active_runtime(), port, name), daemon=True
-    )
-    p.start()
-    return p
+def _start_copies(port: int, count: int) -> list[mp.Process]:
+    """*count* copies of the service "intr", all known to the router."""
+    procs = [_start(_intr_routed_service, port) for _ in range(count)]
+    wait_for_copies(port, "intr", count)
+    return procs
 
 
-def _connect(port: int, name: str):
+def _connect(port: int):
     """Return (client, conn) connected to *port*."""
     from daffi import Client, TCPTransport
 
-    client = Client(
-        app_name=name, transport=TCPTransport(HOST, port), runtime=active_runtime()
-    )
-    conn = client.connect()
+    client = Client()
+    conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
     return client, conn
 
 
@@ -252,12 +230,12 @@ class TestServiceKilled:
         :class:`~daffi._rpc_proxy.TransmissionFailure`.
         """
         svc = _start_service(free_port)
-        client, conn = _connect(free_port, "intr-dead-call")
+        client, conn = _connect(free_port)
         try:
-            assert conn.rpc(timeout=TIMEOUT).echo("ping") == "ping"
+            assert conn.rpc("intr", timeout=TIMEOUT).echo("ping") == "ping"
             _sigkill(svc)
             with pytest.raises(TransmissionFailure):
-                conn.rpc(timeout=5).echo("after kill")
+                conn.rpc("intr", timeout=5).echo("after kill")
         finally:
             client.stop()
             quiet_kill(svc)
@@ -269,13 +247,9 @@ class TestServiceKilled:
 
         from daffi import Client, TCPTransport
 
-        client = Client(
-            app_name="intr-dead-connect",
-            transport=TCPTransport(HOST, free_port),
-            runtime=active_runtime(),
-        )
+        client = Client()
         with pytest.raises(InitializationError):
-            client.connect()
+            client.connect(TCPTransport(HOST, free_port), runtime=active_runtime())
         # client was never connected so no stop() needed
 
 
@@ -286,12 +260,12 @@ class TestServiceFrozen:
     def test_frozen_server_causes_timeout(self, free_port):
         """SIGSTOP freezes the server; the client times out waiting for a response."""
         svc = _start_service(free_port)
-        client, conn = _connect(free_port, "intr-frozen-timeout")
+        client, conn = _connect(free_port)
         try:
-            assert conn.rpc(timeout=TIMEOUT).echo("warm") == "warm"
+            assert conn.rpc("intr", timeout=TIMEOUT).echo("warm") == "warm"
             _sigstop(svc)
             with pytest.raises(TimeoutError):
-                conn.rpc(timeout=2).echo("frozen")
+                conn.rpc("intr", timeout=2).echo("frozen")
         finally:
             client.stop()
             # Use SIGKILL (not SIGCONT+SIGTERM) so the service's daffi-poller
@@ -303,9 +277,12 @@ class TestServiceFrozen:
         """After SIGCONT the server processes queued messages; a call with a
         generous timeout completes successfully."""
         svc = _start_service(free_port)
-        client, conn = _connect(free_port, "intr-resume")
+        client, conn = _connect(free_port)
         try:
-            assert conn.rpc(timeout=TIMEOUT).echo("before freeze") == "before freeze"
+            assert (
+                conn.rpc("intr", timeout=TIMEOUT).echo("before freeze")
+                == "before freeze"
+            )
 
             _sigstop(svc)
             result_holder: list = []
@@ -313,7 +290,7 @@ class TestServiceFrozen:
 
             def _call():
                 try:
-                    result_holder.append(conn.rpc(timeout=15).echo("resumed"))
+                    result_holder.append(conn.rpc("intr", timeout=15).echo("resumed"))
                 except Exception as exc:
                     error_holder.append(exc)
 
@@ -330,60 +307,59 @@ class TestServiceFrozen:
             quiet_kill(svc)
 
 
-# ── Scenario 3: worker killed during cast ─────────────────────────────────────
+# ── Scenario 3: copy of a service killed before a broadcast ─────────────────────
 
 
-class TestCastWithDeadWorker:
-    def test_cast_succeeds_after_one_worker_dies(self, free_port):
-        """cast() returns results from alive workers when one is killed before
+class TestBroadcastWithDeadCopy:
+    def test_broadcast_succeeds_after_one_copy_dies(self, free_port):
+        """broadcast() returns results from alive copies when one is killed before
         the call and the router has had time to detect the disconnection."""
-        rproc = _start_router(free_port, "intr-router-cast")
-        worker_procs = [
-            _start_worker(free_port, f"intr-cast-worker-{i:02d}")
-            for i in range(N_CAST_WORKERS)
-        ]
-        time.sleep(0.8)  # all workers register
+        rproc = _start_router(free_port)
+        service_procs = _start_copies(free_port, N_COPIES)
 
-        client, conn = _connect(free_port, "intr-cast-caller")
-        # Verify all workers respond first.
-        full = conn.cast(timeout=TIMEOUT).echo("all alive")
-        assert len(full) == N_CAST_WORKERS
+        client, conn = _connect(free_port)
+        # Verify all copies respond first.
+        full = conn.broadcast("intr", timeout=TIMEOUT).echo("all alive")
+        assert len(full) == N_COPIES
 
-        # Kill one worker and wait for the router to detect the disconnection.
-        _sigkill(worker_procs[0], wait=1.5)
+        # The keys are generated node ids: find the one about to die.
+        pids = conn.broadcast("intr", timeout=TIMEOUT).pid()
+        (dead,) = [node for node, pid in pids.items() if pid == service_procs[0].pid]
 
-        partial = conn.cast(timeout=TIMEOUT).echo("one dead")
+        # Kill one copy and wait for the router to detect the disconnection.
+        _sigkill(service_procs[0], wait=1.5)
+
+        partial = conn.broadcast("intr", timeout=TIMEOUT).echo("one dead")
         try:
-            # At most N-1 workers should respond; at least 1.
-            assert 1 <= len(partial) <= N_CAST_WORKERS
-            # The dead worker's name must NOT appear.
-            assert "intr-cast-worker-00" not in partial
+            # At most N-1 copies should respond; at least 1.
+            assert 1 <= len(partial) <= N_COPIES
+            # The dead copy must NOT appear.
+            assert dead not in partial
         finally:
             client.stop()
-            for p in worker_procs[1:]:
+            for p in service_procs[1:]:
                 quiet_kill(p)
             quiet_kill(rproc)
 
-    def test_cast_nowait_does_not_hang_with_dead_worker(self, free_port):
-        """cast_nowait() must return immediately regardless of dead workers."""
-        rproc = _start_router(free_port, "intr-router-nowait")
-        worker_procs = [
-            _start_worker(free_port, f"intr-nw-worker-{i:02d}") for i in range(3)
-        ]
-        time.sleep(0.8)
+    def test_broadcast_nowait_does_not_hang_with_dead_copy(self, free_port):
+        """broadcast_nowait() must return immediately regardless of dead copies."""
+        rproc = _start_router(free_port)
+        service_procs = _start_copies(free_port, 3)
 
-        client, conn = _connect(free_port, "intr-nw-caller")
-        _sigkill(worker_procs[0], wait=0.5)
+        client, conn = _connect(free_port)
+        _sigkill(service_procs[0], wait=0.5)
 
         t0 = time.monotonic()
-        conn.cast_nowait().echo("fire and forget")
+        conn.broadcast_nowait("intr").echo("fire and forget")
         elapsed = time.monotonic() - t0
 
         try:
-            assert elapsed < 2.0, f"cast_nowait took {elapsed:.2f}s — should be instant"
+            assert (
+                elapsed < 2.0
+            ), f"broadcast_nowait took {elapsed:.2f}s — should be instant"
         finally:
             client.stop()
-            for p in worker_procs[1:]:
+            for p in service_procs[1:]:
                 quiet_kill(p)
             quiet_kill(rproc)
 
@@ -400,13 +376,13 @@ class TestBigMessageInterruption:
         because the server process is SIGSTOP'd) or fail with a write error
         once TCP gives up — both are acceptable outcomes.
         """
-        svc = _start_service(free_port, "intr-big-frozen")
-        client, conn = _connect(free_port, "intr-big-caller")
+        svc = _start_service(free_port)
+        client, conn = _connect(free_port)
         try:
-            assert conn.rpc(timeout=TIMEOUT).echo(b"tiny") == b"tiny"
+            assert conn.rpc("intr", timeout=TIMEOUT).echo(b"tiny") == b"tiny"
             _sigstop(svc)
             with pytest.raises((TransmissionFailure, TimeoutError)):
-                conn.rpc(timeout=3).echo(bytes(BIG_MSG_SIZE))
+                conn.rpc("intr", timeout=3).echo(bytes(BIG_MSG_SIZE))
         finally:
             client.stop()
             _sigkill(svc)  # SIGKILL on stopped process; avoids poller race
@@ -414,17 +390,17 @@ class TestBigMessageInterruption:
     def test_big_message_succeeds_after_service_restart(self, free_port):
         """After the service is restarted, a fresh client can send an 8 MiB
         echo round-trip successfully."""
-        svc = _start_service(free_port, "intr-big-restart")
-        client, conn = _connect(free_port, "intr-big-restart-caller")
+        svc = _start_service(free_port)
+        client, conn = _connect(free_port)
         payload = bytes(BIG_MSG_SIZE)
-        assert conn.rpc(timeout=TIMEOUT).echo(payload) == payload
+        assert conn.rpc("intr", timeout=TIMEOUT).echo(payload) == payload
         client.stop()
 
         _sigkill(svc, wait=0.5)
-        svc2 = _start_service(free_port, "intr-big-restart-2")
-        client2, conn2 = _connect(free_port, "intr-big-restart-caller-2")
+        svc2 = _start_service(free_port)
+        client2, conn2 = _connect(free_port)
         try:
-            result = conn2.rpc(timeout=60).echo(payload)
+            result = conn2.rpc("intr", timeout=60).echo(payload)
             assert result == payload
         finally:
             client2.stop()
@@ -433,8 +409,8 @@ class TestBigMessageInterruption:
     def test_big_message_concurrent_interruption(self, free_port):
         """A second thread kills the service while the first is sending 8 MiB.
         The sending thread must receive an error (not block forever)."""
-        svc = _start_service(free_port, "intr-big-conc")
-        client, conn = _connect(free_port, "intr-big-conc-caller")
+        svc = _start_service(free_port)
+        client, conn = _connect(free_port)
         payload = bytes(BIG_MSG_SIZE)
 
         error_holder: list = []
@@ -442,7 +418,7 @@ class TestBigMessageInterruption:
 
         def _sender():
             try:
-                result_holder.append(conn.rpc(timeout=10).echo(payload))
+                result_holder.append(conn.rpc("intr", timeout=10).echo(payload))
             except Exception as exc:
                 error_holder.append(exc)
 
@@ -486,15 +462,15 @@ class TestDisconnectedWithBigTimeout:
         """Kill the service, then call rpc(timeout=300).
         Disconnected (or TransmissionFailure on a dead socket) must be raised
         within a few seconds, not after the 300 s timeout."""
-        svc = _start_service(free_port, "intr-disc-before")
-        client, conn = _connect(free_port, "intr-disc-before-caller")
+        svc = _start_service(free_port)
+        client, conn = _connect(free_port)
         try:
-            assert conn.rpc(timeout=TIMEOUT).echo("warm") == "warm"
+            assert conn.rpc("intr", timeout=TIMEOUT).echo("warm") == "warm"
             _sigkill(svc, wait=0.5)  # disconnect propagates before next call
 
             t0 = time.monotonic()
             with pytest.raises((Disconnected, TransmissionFailure)):
-                conn.rpc(timeout=BIG_TIMEOUT).echo("after disconnect")
+                conn.rpc("intr", timeout=BIG_TIMEOUT).echo("after disconnect")
             elapsed = time.monotonic() - t0
 
             assert elapsed < _MAX_DISCONNECT_LATENCY, (
@@ -507,9 +483,9 @@ class TestDisconnectedWithBigTimeout:
 
     def test_disconnect_during_call_raises_immediately(self, free_port):
         """Kill the service while rpc(timeout=300) is blocked waiting for a
-        slow callback.  Disconnected must propagate within a few seconds."""
-        svc = _start_slow_service(free_port, "intr-disc-during")
-        client, conn = _connect(free_port, "intr-disc-during-caller")
+        slow method.  Disconnected must propagate within a few seconds."""
+        svc = _start_service(free_port, _intr_slow_service)
+        client, conn = _connect(free_port)
 
         error_holder: list = []
         elapsed_holder: list = []
@@ -517,7 +493,7 @@ class TestDisconnectedWithBigTimeout:
         def _call():
             t0 = time.monotonic()
             try:
-                conn.rpc(timeout=BIG_TIMEOUT).slow_echo("payload")
+                conn.rpc("intr", timeout=BIG_TIMEOUT).slow_echo("payload")
             except Exception as exc:
                 error_holder.append(exc)
             elapsed_holder.append(time.monotonic() - t0)

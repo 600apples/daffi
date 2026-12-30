@@ -1,33 +1,41 @@
 """
 router/03_bidirectional — Node B.
 
-Registers a 'greet' callback, waits for node-a, then calls status() on it.
-Node A does the symmetric thing — each node is both a caller and a worker.
+Runs the 'greeter' service, and a client that calls the 'monitor' service of
+node-a.  A service only answers calls; making them takes a client.
 
 Start 1_router.py first, then this, then 3_node_a.py.
 """
 
 import time
 
-from daffi import Client, callback, TCPTransport
+from daffi import Client, Service, TCPTransport
+
+ROUTER = TCPTransport("127.0.0.1", 6003)
+
+service = Service("greeter")
 
 
-@callback
+@service.callback
 def greet(name: str) -> str:
     print(f"[node-b] greet({name!r}) called")
     return f"Hello, {name}! — from node-b"
 
 
 if __name__ == "__main__":
-    node = Client(app_name="node-b", transport=TCPTransport("0.0.0.0", 6003))
-    conn = node.connect()
-    print("node-b connected — waiting for node-a…")
+    service.connect_to_router(ROUTER)
 
-    conn.wait_for_members("node-a", timeout=30)
-    print("node-a is online — calling status()")
+    client = Client(client_name="node-b")
+    conn = client.connect(ROUTER)
+    print("node-b connected — waiting for 'monitor'…")
 
-    result = conn.rpc(timeout=5, receiver="node-a").status()
+    conn.wait_for_services("monitor", timeout=30)
+    print("'monitor' is online — calling status()")
+
+    result = conn.rpc("monitor", timeout=5).status()
     print(f"[node-b] node-a replied: {result!r}")
 
+    # Give node-a time to make its call too.
     time.sleep(3)
-    node.stop()
+    client.stop()
+    service.stop()

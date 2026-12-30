@@ -51,6 +51,7 @@ N = 100_000
 WARMUP = 20
 TIMEOUT = 30
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -144,31 +145,29 @@ def _measure(label: str, call) -> list[float]:
 
 def _proc_daffi_tcp(runtime: str, port: int) -> None:
     _silence_daffi(runtime)
-    from daffi import Service, TCPTransport, callback
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="zmq-cmp-svc", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), runtime=runtime)
     svc.join()
 
 
 def _proc_daffi_uds(runtime: str, path: str) -> None:
     _silence_daffi(runtime)
-    from daffi import Service, UnixTransport, callback
+    from daffi import Service, UnixTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="zmq-cmp-svc", transport=UnixTransport(path), runtime=runtime
-    )
-    svc.start()
+    svc.start(UnixTransport(path), runtime=runtime)
     svc.join()
 
 
@@ -184,12 +183,10 @@ def bench_daffi_tcp(wire: str) -> list[float]:
     try:
         _wait_for_port(port)
         time.sleep(0.15)
-        client = Client(
-            app_name="zmq-cmp-cli",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
+        client = Client()
+        c = client.connect(TCPTransport(HOST, port), runtime=active_runtime()).rpc(
+            SERVICE, timeout=TIMEOUT, serde=SerdeFormat.OPAQUE
         )
-        c = client.connect().rpc(timeout=TIMEOUT, serde=SerdeFormat.OPAQUE)
         try:
             return _measure("daffi-tcp", lambda: c.echo(wire))
         finally:
@@ -211,12 +208,10 @@ def bench_daffi_uds(wire: str) -> list[float]:
     try:
         _wait_for_unix(path)
         time.sleep(0.15)
-        client = Client(
-            app_name="zmq-cmp-cli",
-            transport=UnixTransport(path),
-            runtime=active_runtime(),
+        client = Client()
+        c = client.connect(UnixTransport(path), runtime=active_runtime()).rpc(
+            SERVICE, timeout=TIMEOUT, serde=SerdeFormat.OPAQUE
         )
-        c = client.connect().rpc(timeout=TIMEOUT, serde=SerdeFormat.OPAQUE)
         try:
             return _measure("daffi-uds", lambda: c.echo(wire))
         finally:

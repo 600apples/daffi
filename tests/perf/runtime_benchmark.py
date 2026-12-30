@@ -3,12 +3,12 @@ Compare daffi's native runtimes: ``threads`` vs ``evented``.
 
 Every scenario runs once per model in a fresh interpreter. That
 interpreter locks the runtime with ``dfcore.setRuntime`` and passes the
-same value into every spawned Service, Router, and worker.
+same value into every spawned Service and Router.
 
 Scenarios
 ---------
 1. Sequential RPC latency, Client → Service          (one hop)
-2. Sequential RPC latency, Client → Router → worker  (two hops)
+2. Sequential RPC latency, Client → Router → Service (two hops)
 3. Throughput with many concurrent clients → Service, plus the number of
    native threads the Service process needs to serve them.
 
@@ -44,6 +44,7 @@ import threading
 import time
 
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 MODELS = ("threads", "evented")
 PAYLOAD = {"order": 42, "items": [{"sku": f"item-{i}", "qty": i} for i in range(20)]}
 
@@ -97,16 +98,15 @@ def _thread_count(pid: int) -> int:
 
 def _proc_service(runtime: str, port: int) -> None:
     _silence(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="bench-service", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), runtime=runtime)
     svc.join()
 
 
@@ -114,25 +114,22 @@ def _proc_router(runtime: str, port: int) -> None:
     _silence(runtime)
     from daffi import Router, TCPTransport
 
-    router = Router(
-        app_name="bench-router", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    router.start()
+    router = Router()
+    router.start(TCPTransport(HOST, port), runtime=runtime)
     router.join()
 
 
-def _proc_worker(runtime: str, port: int) -> None:
+def _proc_routed_service(runtime: str, port: int) -> None:
     _silence(runtime)
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    client = Client(
-        app_name="bench-worker", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    client.connect()
+    service.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
     while True:
         time.sleep(1)
 
@@ -147,7 +144,7 @@ def _stop(*procs: mp.Process) -> None:
 
 
 def _sequential(conn, calls: int) -> dict:
-    rpc = conn.rpc(timeout=30)
+    rpc = conn.rpc(SERVICE, timeout=30)
     for _ in range(200):
         rpc.echo(PAYLOAD)
     lat = []
@@ -178,13 +175,9 @@ def bench_direct(calls: int) -> dict:
     svc.start()
     try:
         _wait_for_port(port)
-        client = Client(
-            app_name="bench-direct",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
-        conn.wait_for_members("bench-service", timeout=10)
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+        conn.wait_for_services(SERVICE, timeout=10)
         result = _sequential(conn, calls)
         client.stop()
         return result
@@ -205,8 +198,8 @@ def bench_router(calls: int) -> dict:
         daemon=True,
     )
     router.start()
-    worker = mp.Process(
-        target=_proc_worker,
+    service = mp.Process(
+        target=_proc_routed_service,
         args=(
             active_runtime(),
             port,
@@ -215,19 +208,15 @@ def bench_router(calls: int) -> dict:
     )
     try:
         _wait_for_port(port)
-        worker.start()
-        client = Client(
-            app_name="bench-caller",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
-        conn.wait_for_members("bench-worker", timeout=10)
+        service.start()
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+        conn.wait_for_services(SERVICE, timeout=10)
         result = _sequential(conn, calls)
         client.stop()
         return result
     finally:
-        _stop(worker, router)
+        _stop(service, router)
 
 
 def bench_concurrent(n_clients: int, seconds: float) -> dict:
@@ -252,13 +241,9 @@ def bench_concurrent(n_clients: int, seconds: float) -> dict:
         clients, conns = [], []
         connect_started = time.perf_counter()
         for i in range(n_clients):
-            client = Client(
-                app_name=f"bench-c{i}",
-                transport=TCPTransport(HOST, port),
-                runtime=active_runtime(),
-            )
-            conn = client.connect()
-            conn.wait_for_members("bench-service", timeout=10)
+            client = Client()
+            conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+            conn.wait_for_services(SERVICE, timeout=10)
             clients.append(client)
             conns.append(conn)
             if (i + 1) % 200 == 0 or i + 1 == n_clients:
@@ -275,7 +260,7 @@ def bench_concurrent(n_clients: int, seconds: float) -> dict:
         deadline = [0.0]
 
         def run(idx: int) -> None:
-            rpc = conns[idx].rpc(timeout=30)
+            rpc = conns[idx].rpc(SERVICE, timeout=30)
             start.wait()
             n = 0
             while time.perf_counter() < deadline[0]:

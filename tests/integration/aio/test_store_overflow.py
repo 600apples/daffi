@@ -19,11 +19,19 @@ from tests.conftest import active_runtime
 
 import asyncio
 import multiprocessing as mp
-import time
 
 import pytest
 
-from .conftest import HOST, TIMEOUT, wait_for_port, silence_subprocess, quiet_kill
+from .conftest import (
+    HOST,
+    TIMEOUT,
+    wait_for_port,
+    wait_for_services,
+    silence_subprocess,
+    quiet_kill,
+)
+
+OVERFLOW = "overflow-aio-svc"
 
 
 class _AsyncBarrier2:
@@ -50,29 +58,28 @@ def _proc_service_overflow(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, SerdeFormat, TCPTransport
+        from daffi import SerdeFormat, TCPTransport
         from daffi.aio import AsyncService
 
+        svc = AsyncService(OVERFLOW)
         _barrier = _AsyncBarrier2()
 
-        @callback
+        @svc.callback
         async def hold_echo(payload):
             """Block until two callers have sent, then return."""
             await _barrier.wait()
             return payload
 
-        @callback
+        @svc.callback
         async def fast_echo(payload):
             return payload
 
-        svc = AsyncService(
-            app_name="overflow-aio-svc",
+        await svc.start(
+            TCPTransport(HOST, port),
             workers=4,
-            transport=TCPTransport(HOST, port),
             runtime=runtime,
             serdes=SerdeFormat.ALL,
         )
-        await svc.start()
         await svc.join()
 
     asyncio.run(_main())
@@ -90,7 +97,7 @@ def overflow_service(free_port):
     )
     proc.start()
     wait_for_port(free_port, proc=proc)
-    time.sleep(0.2)
+    wait_for_services(free_port, OVERFLOW)
     yield free_port
     quiet_kill(proc)
 
@@ -111,12 +118,10 @@ class TestStoreOverflowAsync:
         from daffi._bindings import send_message_from_client, MessageFlag
         from daffi._serialization import Serializer, SerdeFormat
 
-        client = AsyncClient(
-            app_name="overflow-aio-caller",
-            transport=TCPTransport(HOST, overflow_service),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, overflow_service), runtime=active_runtime()
         )
-        conn = await client.connect()
         conn_num = client._conn_num
 
         try:
@@ -129,7 +134,7 @@ class TestStoreOverflowAsync:
                 flag=MessageFlag.REQUEST,
                 serde=SerdeFormat.PICKLE,
                 receiver="",
-                func_name="hold_echo",
+                func_name=f"{OVERFLOW}.hold_echo",
                 return_result=True,
                 conn_num=conn_num,
                 is_bytes=ib_a,
@@ -142,7 +147,7 @@ class TestStoreOverflowAsync:
                 flag=MessageFlag.REQUEST,
                 serde=SerdeFormat.PICKLE,
                 receiver="",
-                func_name="hold_echo",
+                func_name=f"{OVERFLOW}.hold_echo",
                 return_result=True,
                 conn_num=conn_num,
                 is_bytes=ib_b,
@@ -173,7 +178,7 @@ class TestStoreOverflowAsync:
             }, f"Expected both payloads delivered, got: {results}"
 
             # Connection must still be alive.
-            result = await conn.rpc(timeout=TIMEOUT).fast_echo("still-alive")
+            result = await conn.rpc(OVERFLOW, timeout=TIMEOUT).fast_echo("still-alive")
             assert result == "still-alive"
         finally:
             await client.stop()

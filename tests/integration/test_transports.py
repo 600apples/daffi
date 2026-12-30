@@ -2,7 +2,7 @@
 Several transports on one Router or Service.
 
 Every listener belongs to the same node.  A client that arrives on one
-transport must be able to call a worker that connected on another.  The node
+transport must be able to call a service that connected on another.  The node
 binds all listeners together and gets one handle for them: either every
 listener comes up or none stays bound, and stopping releases all of them.
 """
@@ -106,84 +106,68 @@ def _materialize(
     return items
 
 
-def _callbacks():
-    from daffi import callback
-
-    @callback
+def _add_callbacks(service) -> None:
+    @service.callback
     def echo(payload):
         return payload
 
-    @callback
+    @service.callback
     def add(a: int, b: int) -> int:
         return a + b
 
-    @callback
+    @service.callback
     def who():
-        return os.environ["DAFFI_WHO"]
+        return service.service_name
 
-    @callback
+    @service.callback
     def sleepy(seconds: float) -> float:
         time.sleep(seconds)
         return seconds
 
 
 def _service_proc(
-    runtime: str, spec, app_name: str, bare: bool, tls: tuple | None
+    runtime: str, spec, service_name: str, bare: bool, tls: tuple | None
 ) -> None:
     silence_subprocess(runtime)
-    os.environ["DAFFI_WHO"] = app_name
     from daffi import Service
 
-    _callbacks()
-    svc = Service(
-        app_name=app_name,
-        transport=_materialize(spec, bare=bare, tls=tls),
-        workers=2,
-        runtime=runtime,
-    )
-    svc.start()
+    svc = Service(service_name)
+    _add_callbacks(svc)
+    svc.start(_materialize(spec, bare=bare, tls=tls), workers=2, runtime=runtime)
     svc.join()
 
 
-def _router_proc(runtime: str, spec, app_name: str) -> None:
+def _router_proc(runtime: str, spec) -> None:
     silence_subprocess(runtime)
     from daffi import Router
 
-    router = Router(app_name=app_name, transport=_materialize(spec), runtime=runtime)
-    router.start()
+    router = Router()
+    router.start(_materialize(spec), runtime=runtime)
     router.join()
 
 
-def _async_service_proc(runtime: str, spec, app_name: str) -> None:
+def _async_service_proc(runtime: str, spec, service_name: str) -> None:
     silence_subprocess(runtime)
-    os.environ["DAFFI_WHO"] = app_name
 
     async def main():
         from daffi.aio import AsyncService
 
-        _callbacks()
-        svc = AsyncService(
-            app_name=app_name,
-            transport=_materialize(spec),
-            workers=2,
-            runtime=runtime,
-        )
-        await svc.start()
+        svc = AsyncService(service_name)
+        _add_callbacks(svc)
+        await svc.start(_materialize(spec), workers=2, runtime=runtime)
         await svc.join()
 
     asyncio.run(main())
 
 
-def _async_router_proc(runtime: str, spec, app_name: str) -> None:
+def _async_router_proc(runtime: str, spec) -> None:
     silence_subprocess(runtime)
 
     async def main():
         from daffi.aio import AsyncRouter
 
-        router = AsyncRouter(
-            app_name=app_name, transport=_materialize(spec), runtime=runtime
-        )
-        await router.start()
+        router = AsyncRouter()
+        await router.start(_materialize(spec), runtime=runtime)
         await router.join()
 
     asyncio.run(main())
@@ -193,26 +177,24 @@ def _router_until(runtime: str, spec, started, stop) -> None:
     silence_subprocess(runtime)
     from daffi import Router
 
-    router = Router(app_name="rt-until", transport=_materialize(spec), runtime=runtime)
-    router.start()
+    router = Router()
+    router.start(_materialize(spec), runtime=runtime)
     started.set()
     stop.wait()
     router.stop()
 
 
-def _worker_proc(runtime: str, endpoint, app_name: str, tls_ca: str | None) -> None:
+def _routed_service_proc(
+    runtime: str, endpoint, service_name: str, tls_ca: str | None
+) -> None:
     silence_subprocess(runtime)
-    os.environ["DAFFI_WHO"] = app_name
-    from daffi import Client
+    from daffi import Service
 
-    _callbacks()
-    client = Client(
-        app_name=app_name,
-        transport=_materialize([endpoint], bare=True, ca=tls_ca),
-        workers=2,
-        runtime=runtime,
+    svc = Service(service_name)
+    _add_callbacks(svc)
+    svc.connect_to_router(
+        _materialize([endpoint], bare=True, ca=tls_ca), workers=2, runtime=runtime
     )
-    client.connect()
     while True:
         time.sleep(0.5)
 
@@ -225,42 +207,36 @@ def _spawn(target, args):
 
 def _rpc(
     endpoint,
-    receiver: str,
+    service_name: str,
     fn: str,
     *args,
     tls_ca: str | None = None,
-    app_name: str = "caller",
+    client_name: str = "caller",
 ):
     from daffi import Client
 
-    client = Client(
-        app_name=app_name,
-        transport=_materialize([endpoint], bare=True, ca=tls_ca),
-        runtime=active_runtime(),
+    client = Client(client_name=client_name)
+    conn = client.connect(
+        _materialize([endpoint], bare=True, ca=tls_ca), runtime=active_runtime()
     )
-    conn = client.connect()
     try:
-        conn.wait_for_members(receiver, timeout=20)
-        return getattr(conn.rpc(timeout=TIMEOUT, receiver=receiver), fn)(*args)
+        conn.wait_for_services(service_name, timeout=20)
+        return getattr(conn.rpc(service_name, timeout=TIMEOUT), fn)(*args)
     finally:
         client.stop()
 
 
-def _caller_proc(runtime: str, endpoint, receiver: str, calling) -> None:
+def _caller_proc(runtime: str, endpoint, service_name: str, calling) -> None:
     """Keep one slow call in flight until killed."""
     silence_subprocess(runtime)
     from daffi import Client
 
-    client = Client(
-        app_name="doomed-caller",
-        transport=_materialize([endpoint], bare=True),
-        runtime=runtime,
-    )
-    conn = client.connect()
-    conn.wait_for_members(receiver, timeout=20)
+    client = Client(client_name="doomed-caller")
+    conn = client.connect(_materialize([endpoint], bare=True), runtime=runtime)
+    conn.wait_for_services(service_name, timeout=20)
     calling.set()
     while True:
-        conn.rpc(timeout=TIMEOUT, receiver=receiver).sleepy(5)
+        conn.rpc(service_name, timeout=TIMEOUT).sleepy(5)
 
 
 def _tcp(port: int):
@@ -313,44 +289,43 @@ def _released(endpoint) -> bool:
     return not _accepts(endpoint)
 
 
-def _worker_threads(timeout: float = 5.0) -> list[str]:
-    """Names of daffi worker threads still alive once *timeout* passes or none
-    are left; ``stop()`` does not wait for them to exit."""
+def _worker_threads(service_name: str, timeout: float = 5.0) -> list[str]:
+    """Names of the worker threads of *service_name* still alive once *timeout*
+    passes or none are left; ``stop()`` does not wait for them to exit."""
     import threading
 
     deadline = time.monotonic() + timeout
     while True:
         names = [
-            t.name for t in threading.enumerate() if t.name.startswith("daffi-worker")
+            t.name
+            for t in threading.enumerate()
+            if t.name.startswith(f"daffi-{service_name}")
         ]
         if not names or time.monotonic() > deadline:
             return names
         time.sleep(0.01)
 
 
-def _members(conn) -> set[str]:
-    from daffi._rpc_proxy import get_available_members
+def _offered(conn, service_name: str) -> bool:
+    from daffi._rpc_proxy import missing_services
 
-    return {m["name"] for m in get_available_members(conn.client._conn_num)}
+    return not missing_services(conn.client._conn_num, [service_name])
 
 
-def _wait_gone(conn, name: str, timeout: float = 20.0) -> None:
+def _wait_gone(conn, service_name: str, timeout: float = 20.0) -> None:
     deadline = time.monotonic() + timeout
-    while name in _members(conn):
+    while _offered(conn, service_name):
         if time.monotonic() > deadline:
-            raise TimeoutError(f"{name} still listed as a member")
+            raise TimeoutError(f"{service_name} is still offered")
         time.sleep(0.1)
 
 
-def _connect(endpoint, app_name: str):
+def _connect(endpoint, client_name: str):
     from daffi import Client
 
-    client = Client(
-        app_name=app_name,
-        transport=_materialize([endpoint], bare=True),
-        runtime=active_runtime(),
-    )
-    return client, client.connect()
+    client = Client(client_name=client_name)
+    conn = client.connect(_materialize([endpoint], bare=True), runtime=active_runtime())
+    return client, conn
 
 
 def _isolated(target, *args, timeout: float = 90.0):
@@ -399,17 +374,58 @@ def _unbindable_unix() -> tuple:
 # ── bodies run by _isolated() ─────────────────────────────────────────────────
 
 
-def _start_stop_once(spec, node: str) -> dict:
-    from daffi import Router, Service
+ISO_SERVICE = "iso-service"
 
-    cls = Router if node == "router" else Service
-    app = cls(
-        app_name=f"iso-{node}",
-        transport=_materialize(spec),
+
+def _new_app(node: str, sync: bool = True):
+    """A router or a service, not started."""
+    from daffi import Router, Service
+    from daffi.aio import AsyncRouter, AsyncService
+
+    if node == "router":
+        return Router() if sync else AsyncRouter()
+    return (Service if sync else AsyncService)(ISO_SERVICE)
+
+
+def _node_of(app):
+    """What holds the listeners of *app*: a router itself, or the node that a
+    service runs on (None unless it is running)."""
+    from daffi._service_base import ServiceBase
+
+    return app._daffi_node if isinstance(app, ServiceBase) else app
+
+
+def _conn_num(app) -> int | None:
+    node = _node_of(app)
+    return None if node is None else node._conn_num
+
+
+def _started_transports(spec, shape: str, node: str) -> dict:
+    """What a node reports for the transports it was started with."""
+    items = _materialize(spec)
+    app = _new_app(node)
+    app.start(
+        {"bare": items[0], "list": items, "tuple": tuple(items)}[shape],
         runtime=active_runtime(),
     )
-    app.start()
-    conn_num = app._conn_num
+    try:
+        running = _node_of(app)
+        return {
+            "is_list": isinstance(running.transports, list),
+            "same": [
+                got is given
+                for got, given in zip(running.transports, items, strict=True)
+            ],
+            "info": running.info,
+        }
+    finally:
+        app.stop()
+
+
+def _start_stop_once(spec, node: str) -> dict:
+    app = _new_app(node)
+    app.start(_materialize(spec), runtime=active_runtime())
+    conn_num = _conn_num(app)
     # Every listener must accept as soon as start() returns, without waiting.
     reachable = [_accepts(endpoint) for endpoint in spec]
     began = time.monotonic()
@@ -424,19 +440,16 @@ def _start_stop_once(spec, node: str) -> dict:
 
 
 def _start_with_one_bad_listener(spec, bad: int, node: str) -> dict:
-    from daffi import Router, Service
-
     from daffi.exceptions import InitializationError as InitError
 
     blocker = _occupy(spec[bad]) if spec[bad][0] == "tcp" else None
-    cls = Router if node == "router" else Service
-    app = cls(
-        app_name=f"iso-bad-{node}",
-        transport=_materialize(spec),
-        runtime=active_runtime(),
-    )
+    app = _new_app(node)
+
+    def start():
+        app.start(_materialize(spec), runtime=active_runtime())
+
     try:
-        app.start()
+        start()
     except InitError as exc:
         error = str(exc)
     else:
@@ -448,12 +461,12 @@ def _start_with_one_bad_listener(spec, bad: int, node: str) -> dict:
     others = [endpoint for i, endpoint in enumerate(spec) if i != bad]
     result = {
         "error": error,
-        "conn_num": app._conn_num,
+        "conn_num": _conn_num(app),
         "others_released": [_released(endpoint) for endpoint in others],
     }
     if blocker is not None:
-        # The same node starts cleanly once the address is free again.
-        app.start()
+        # The same router or service starts cleanly once the address is free.
+        start()
         result["retry_reachable"] = [_accepts(endpoint) for endpoint in spec]
         app.stop()
         result["retry_released"] = [_released(endpoint) for endpoint in spec]
@@ -462,73 +475,62 @@ def _start_with_one_bad_listener(spec, bad: int, node: str) -> dict:
 
 def _start_failing_after_peers_connected(spec, node: str, sync: bool = True) -> dict:
     """Connect a peer through every listener while start() is still running,
-    then fail the step after the bind.  start() must raise, drop every peer,
-    close every listener and stay retryable."""
-    from daffi import Client, Router, Service
-    from daffi._rpc_proxy import RpcProxy
-    from daffi.aio import AsyncRouter, AsyncService
+    then fail.  start() must raise, drop every peer, close every listener and
+    stay retryable."""
+    from daffi import Client, dfcore
 
     peers = []
+    failed_nodes = []
+    app = _new_app(node, sync)
 
-    def connect_everyone_then_fail(*_):
+    # The last step of start(), and the first at which a peer gets an answer.
+    start_server = dfcore.startServer
+
+    def connect_everyone_then_fail(conn_num):
+        start_server(conn_num)
+        failed_nodes.append(_node_of(app))
         for i, endpoint in enumerate(spec):
-            client = Client(
-                app_name=f"peer-{i}",
-                transport=_materialize([endpoint], bare=True),
-                runtime=active_runtime(),
+            client = Client(client_name=f"peer-{i}")
+            client.connect(
+                _materialize([endpoint], bare=True), runtime=active_runtime()
             )
-            client.connect()
             peers.append(client)
         raise RuntimeError("late start failure")
 
-    kwargs = {"workers": 2} if node == "service" else {}
-    if sync:
-        cls = Router if node == "router" else Service
-    else:
-        cls = AsyncRouter if node == "router" else AsyncService
-    app = cls(
-        app_name=f"iso-late-{node}",
-        transport=_materialize(spec),
-        runtime=active_runtime(),
-        **kwargs,
-    )
-
-    # Routers fail while registering executors; Services one step later, in
-    # the handshake, after their dispatcher has started polling.
-    original_handshake = RpcProxy._process_service_handshake
-    if node == "router":
-        app._register_executors = connect_everyone_then_fail
-    else:
-        RpcProxy._process_service_handshake = classmethod(connect_everyone_then_fail)
+    settings = {"workers": 2} if node == "service" else {}
 
     async def start_async():
-        await app.start()
+        await app.start(_materialize(spec), runtime=active_runtime(), **settings)
 
     def start():
         if sync:
-            app.start()
+            app.start(_materialize(spec), runtime=active_runtime(), **settings)
         else:
             asyncio.run(start_async())
 
+    dfcore.startServer = connect_everyone_then_fail
     try:
         start()
     except RuntimeError as exc:
         error = str(exc)
     else:
-        raise AssertionError("start() succeeded although a step after the bind failed")
+        raise AssertionError("start() succeeded although its last step failed")
+    finally:
+        dfcore.startServer = start_server
 
     deadline = time.monotonic() + 15
     while not all(p._disconnected or p._stop_event.is_set() for p in peers):
         if time.monotonic() > deadline:
             break
         time.sleep(0.05)
+    (failed,) = failed_nodes
     result = {
         "error": error,
         "peers": len(peers),
         "peers_dropped": [p._disconnected or p._stop_event.is_set() for p in peers],
-        "conn_num": app._conn_num,
-        "dispatcher_gone": app._task_dispatcher is None,
-        "worker_threads": _worker_threads(),
+        "conn_num": failed._conn_num,
+        "dispatcher_gone": failed._task_dispatcher is None,
+        "worker_threads": _worker_threads(ISO_SERVICE),
         "released": [_released(endpoint) for endpoint in spec],
     }
     for peer in peers:
@@ -537,10 +539,6 @@ def _start_failing_after_peers_connected(spec, node: str, sync: bool = True) -> 
         except BaseException:
             pass
 
-    if node == "router":
-        del app._register_executors
-    else:
-        RpcProxy._process_service_handshake = original_handshake
     start()
     result["retry_reachable"] = [_accepts(endpoint) for endpoint in spec]
     if sync:
@@ -550,19 +548,16 @@ def _start_failing_after_peers_connected(spec, node: str, sync: bool = True) -> 
 
 def _failed_service_start_threads(spec) -> dict:
     """A Service pre-starts its worker threads; a failed bind must stop them."""
-    from daffi import Service
-
     from daffi.exceptions import InitializationError as InitError
 
     blocker = _occupy(spec[-1])
-    svc = Service(
-        app_name="iso-threads",
-        transport=_materialize(spec),
-        workers=3,
-        runtime=active_runtime(),
-    )
+    svc = _new_app("service")
+
+    def start():
+        svc.start(_materialize(spec), workers=3, runtime=active_runtime())
+
     try:
-        svc.start()
+        start()
     except InitError as exc:
         error = str(exc)
     else:
@@ -570,24 +565,25 @@ def _failed_service_start_threads(spec) -> dict:
         raise AssertionError("start() succeeded although a listener could not bind")
     finally:
         blocker.close()
-    return {
+    result = {
         "error": error,
-        "worker_threads": _worker_threads(),
+        "worker_threads": _worker_threads(ISO_SERVICE),
         "others_released": [_released(endpoint) for endpoint in spec[:-1]],
     }
+    # A running service does have such threads.
+    start()
+    result["running_threads"] = len(_worker_threads(ISO_SERVICE, timeout=0))
+    svc.stop()
+    return result
 
 
 def _restart_cycles(spec, rounds: int) -> list[list[bool]]:
     from daffi import Router
 
     seen = []
-    for i in range(rounds):
-        router = Router(
-            app_name=f"iso-cycle-{i}",
-            transport=_materialize(spec),
-            runtime=active_runtime(),
-        )
-        router.start()
+    for _ in range(rounds):
+        router = Router()
+        router.start(_materialize(spec), runtime=active_runtime())
         seen.append([_accepts(endpoint) for endpoint in spec])
         router.stop()
         seen.append([_released(endpoint) for endpoint in spec])
@@ -616,13 +612,9 @@ def _async_start_with_one_bad_listener(spec, bad: int) -> dict:
     blocker = _occupy(spec[bad])
 
     async def main():
-        router = AsyncRouter(
-            app_name="iso-async-bad",
-            transport=_materialize(spec),
-            runtime=active_runtime(),
-        )
+        router = AsyncRouter()
         try:
-            await router.start()
+            await router.start(_materialize(spec), runtime=active_runtime())
         except InitError as exc:
             return str(exc)
         await router.stop()
@@ -636,53 +628,46 @@ def _async_start_with_one_bad_listener(spec, bad: int) -> dict:
     return {"error": error, "others_released": [_released(e) for e in others]}
 
 
-class TestConstruction:
-    def test_single_transport_is_not_wrapped(self):
-        from daffi import Router, TCPTransport, UnixTransport
+class TestTransportArgument:
+    @pytest.mark.parametrize("kind", ["tcp", "unix"])
+    def test_single_transport_is_not_wrapped(self, kind):
+        spec = [_tcp(_port()) if kind == "tcp" else _unix(_sock("one"))]
+        result = _isolated(_started_transports, spec, "bare", "router")
+        assert result["is_list"]
+        assert result["same"] == [True]
 
-        tcp = TCPTransport(HOST, 1)
-        router = Router(app_name="one-tcp", transport=tcp, runtime=active_runtime())
-        assert router.transports == [tcp]
-
-        path = "/tmp/daffi-annotation.sock"
-        unix = UnixTransport(path)
-        router = Router(app_name="one-unix", transport=unix, runtime=active_runtime())
-        assert router.transports == [unix]
-
-    def test_list_and_tuple_are_sequences(self):
-        from daffi import Service, TCPTransport
-
-        a, b = TCPTransport(HOST, 2), TCPTransport(HOST, 3)
-        svc = Service(app_name="seq", transport=(a, b), runtime=active_runtime())
-        assert [t.port for t in svc.transports] == [2, 3]
-        assert "tcp://127.0.0.1:2" in svc.info and "tcp://127.0.0.1:3" in svc.info
+    @pytest.mark.parametrize("shape", ["list", "tuple"])
+    def test_list_and_tuple_are_sequences(self, shape):
+        a, b = _port(), _port()
+        result = _isolated(_started_transports, [_tcp(a), _tcp(b)], shape, "service")
+        assert result["same"] == [True, True]
+        assert f"tcp://127.0.0.1:{a}" in result["info"]
+        assert f"tcp://127.0.0.1:{b}" in result["info"]
 
     def test_empty_sequence_is_rejected(self):
         from daffi import Router
 
-        with pytest.raises(InitializationError):
-            Router(transport=[], runtime=active_runtime())
+        with pytest.raises(InitializationError, match="at least one transport"):
+            Router().start([], runtime=active_runtime())
 
     def test_a_string_is_not_a_sequence_of_transports(self):
         from daffi import Service
 
-        with pytest.raises(InitializationError):
-            Service(transport="/tmp/daffi.sock", runtime=active_runtime())
+        with pytest.raises(InitializationError, match="must be a TCPTransport"):
+            Service("svc").start("/tmp/daffi.sock", runtime=active_runtime())
 
     def test_unknown_item_is_rejected(self):
         from daffi import Router, TCPTransport
 
-        with pytest.raises(InitializationError):
-            Router(
-                transport=[TCPTransport(HOST, 1), object()], runtime=active_runtime()
-            )
+        with pytest.raises(InitializationError, match="got object"):
+            Router().start([TCPTransport(HOST, 1), object()], runtime=active_runtime())
 
     def test_duplicate_tcp_transport_is_rejected(self):
         from daffi import Router, TCPTransport
 
         with pytest.raises(InitializationError, match="duplicate transport tcp://"):
-            Router(
-                transport=[TCPTransport(HOST, 7001), TCPTransport(HOST, 7001)],
+            Router().start(
+                [TCPTransport(HOST, 7001), TCPTransport(HOST, 7001)],
                 runtime=active_runtime(),
             )
 
@@ -692,39 +677,44 @@ class TestConstruction:
         path = "/tmp/daffi-dup.sock"
         relative = os.path.relpath(path)
         with pytest.raises(InitializationError, match="duplicate transport unix://"):
-            Service(
-                transport=[UnixTransport(path), UnixTransport(relative)],
+            Service("svc").start(
+                [UnixTransport(path), UnixTransport(relative)],
                 runtime=active_runtime(),
             )
 
     def test_same_port_on_different_hosts_or_ephemeral_ports_are_distinct(self):
-        from daffi import Router, TCPTransport
+        from daffi import TCPTransport
+        from daffi.transports import normalize_transports
 
-        Router(
-            transport=[TCPTransport(HOST, 7002), TCPTransport("localhost", 7002)],
-            runtime=active_runtime(),
-        )
-        Router(
-            transport=[TCPTransport(HOST, 0), TCPTransport(HOST, 0)],
-            runtime=active_runtime(),
-        )
+        # Not started: both hosts may be the same address, which cannot be
+        # bound twice.
+        for pair in (
+            [TCPTransport(HOST, 7002), TCPTransport("localhost", 7002)],
+            [TCPTransport(HOST, 0), TCPTransport(HOST, 0)],
+        ):
+            assert normalize_transports(pair) == pair
 
     def test_client_takes_one_transport(self):
         from daffi import Client, Router, TCPTransport, UnixTransport
 
         tcp = TCPTransport(HOST, 1)
-        client = Client(app_name="one", transport=tcp, runtime=active_runtime())
+        client = Client()
+        assert client.transport is None
+        # Nobody listens there, but the client keeps the address.
+        with pytest.raises(InitializationError, match="Failed to connect"):
+            client.connect(tcp, runtime=active_runtime())
         assert client.transport is tcp
+        client.stop()
 
         with pytest.raises(TypeError):
-            Client(app_name="named-wrong", transports=tcp, runtime=active_runtime())
-        with pytest.raises(InitializationError):
-            Client(
-                transport=[tcp, UnixTransport("/tmp/daffi-client.sock")],
+            Client().connect(transports=tcp, runtime=active_runtime())
+        with pytest.raises(InitializationError, match="must be a TCPTransport"):
+            Client().connect(
+                [tcp, UnixTransport("/tmp/daffi-client.sock")],
                 runtime=active_runtime(),
             )
         with pytest.raises(TypeError):
-            Router(transports=tcp, runtime=active_runtime())
+            Router().start(transports=tcp, runtime=active_runtime())
 
     def test_bad_port_is_rejected(self):
         from daffi import TCPTransport
@@ -765,8 +755,10 @@ class TestServiceManyTransports:
         proc = _spawn(_service_proc, (spec, "svc-mix", False, None))
         try:
             _wait_spec(spec)
-            assert _rpc(_tcp(port), "svc-mix", "add", 2, 3, app_name="c-tcp") == 5
-            assert _rpc(_unix(path), "svc-mix", "who", app_name="c-unix") == "svc-mix"
+            assert _rpc(_tcp(port), "svc-mix", "add", 2, 3, client_name="c-tcp") == 5
+            assert (
+                _rpc(_unix(path), "svc-mix", "who", client_name="c-unix") == "svc-mix"
+            )
         finally:
             quiet_kill(proc)
 
@@ -776,8 +768,10 @@ class TestServiceManyTransports:
         proc = _spawn(_service_proc, (spec, "svc-2tcp", False, None))
         try:
             _wait_spec(spec)
-            assert _rpc(_tcp(b), "svc-2tcp", "echo", b"xyz", app_name="c-b") == b"xyz"
-            assert _rpc(_tcp(a), "svc-2tcp", "add", 1, 1, app_name="c-a") == 2
+            assert (
+                _rpc(_tcp(b), "svc-2tcp", "echo", b"xyz", client_name="c-b") == b"xyz"
+            )
+            assert _rpc(_tcp(a), "svc-2tcp", "add", 1, 1, client_name="c-a") == 2
         finally:
             quiet_kill(proc)
 
@@ -787,8 +781,8 @@ class TestServiceManyTransports:
         proc = _spawn(_service_proc, (spec, "svc-2ux", False, None))
         try:
             _wait_spec(spec)
-            assert _rpc(_unix(second), "svc-2ux", "add", 8, 9, app_name="c2") == 17
-            assert _rpc(_unix(first), "svc-2ux", "echo", [1, 2], app_name="c1") == [
+            assert _rpc(_unix(second), "svc-2ux", "add", 8, 9, client_name="c2") == 17
+            assert _rpc(_unix(first), "svc-2ux", "echo", [1, 2], client_name="c1") == [
                 1,
                 2,
             ]
@@ -802,93 +796,99 @@ class TestServiceManyTransports:
         proc = _spawn(_service_proc, (spec, "svc-3", False, None))
         try:
             _wait_spec(spec)
-            assert _rpc(_tcp(a), "svc-3", "who", app_name="ca") == "svc-3"
-            assert _rpc(_tcp(b), "svc-3", "add", 4, 5, app_name="cb") == 9
-            assert _rpc(_unix(path), "svc-3", "echo", {"k": 1}, app_name="cu") == {
+            assert _rpc(_tcp(a), "svc-3", "who", client_name="ca") == "svc-3"
+            assert _rpc(_tcp(b), "svc-3", "add", 4, 5, client_name="cb") == 9
+            assert _rpc(_unix(path), "svc-3", "echo", {"k": 1}, client_name="cu") == {
                 "k": 1
             }
         finally:
             quiet_kill(proc)
 
 
-class TestRouterSharedMembership:
-    def test_unix_client_calls_tcp_worker(self):
+class TestRouterSharedServices:
+    def test_unix_client_calls_tcp_service(self):
         port = _port()
         path = _sock("r1")
         spec = [_tcp(port), _unix(path)]
-        router = _spawn(_router_proc, (spec, "router-1"))
+        router = _spawn(_router_proc, (spec,))
         try:
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_tcp(port), "worker-tcp", None))
+            service = _spawn(_routed_service_proc, (_tcp(port), "service-tcp", None))
             try:
-                assert _rpc(_unix(path), "worker-tcp", "add", 10, 32) == 42
+                assert _rpc(_unix(path), "service-tcp", "add", 10, 32) == 42
                 assert (
-                    _rpc(_unix(path), "worker-tcp", "echo", "from-unix") == "from-unix"
+                    _rpc(_unix(path), "service-tcp", "echo", "from-unix") == "from-unix"
                 )
             finally:
-                quiet_kill(worker)
+                quiet_kill(service)
         finally:
             quiet_kill(router)
 
-    def test_tcp_client_calls_unix_worker(self):
+    def test_tcp_client_calls_unix_service(self):
         port = _port()
         path = _sock("r2")
         spec = [_unix(path), _tcp(port)]
-        router = _spawn(_router_proc, (spec, "router-2"))
+        router = _spawn(_router_proc, (spec,))
         try:
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_unix(path), "worker-unix", None))
+            service = _spawn(_routed_service_proc, (_unix(path), "service-unix", None))
             try:
-                assert _rpc(_tcp(port), "worker-unix", "who") == "worker-unix"
+                assert _rpc(_tcp(port), "service-unix", "who") == "service-unix"
             finally:
-                quiet_kill(worker)
+                quiet_kill(service)
         finally:
             quiet_kill(router)
 
-    def test_two_tcp_ports_share_workers(self):
+    def test_two_tcp_ports_share_services(self):
         a, b = _port(), _port()
         spec = [_tcp(a), _tcp(b)]
-        router = _spawn(_router_proc, (spec, "router-ports"))
+        router = _spawn(_router_proc, (spec,))
         try:
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_tcp(a), "worker-a", None))
+            service = _spawn(_routed_service_proc, (_tcp(a), "service-a", None))
             try:
-                assert _rpc(_tcp(b), "worker-a", "add", 6, 7, app_name="client-b") == 13
+                assert (
+                    _rpc(_tcp(b), "service-a", "add", 6, 7, client_name="client-b")
+                    == 13
+                )
             finally:
-                quiet_kill(worker)
+                quiet_kill(service)
         finally:
             quiet_kill(router)
 
-    def test_two_unix_sockets_share_workers(self):
+    def test_two_unix_sockets_share_services(self):
         left, right = _sock("rl"), _sock("rr")
         spec = [_unix(left), _unix(right)]
-        router = _spawn(_router_proc, (spec, "router-socks"))
+        router = _spawn(_router_proc, (spec,))
         try:
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_unix(left), "worker-left", None))
+            service = _spawn(_routed_service_proc, (_unix(left), "service-left", None))
             try:
-                assert _rpc(_unix(right), "worker-left", "echo", "cross") == "cross"
+                assert _rpc(_unix(right), "service-left", "echo", "cross") == "cross"
             finally:
-                quiet_kill(worker)
+                quiet_kill(service)
         finally:
             quiet_kill(router)
 
-    def test_three_transports_both_clients_reach_one_worker(self):
+    def test_three_transports_both_clients_reach_one_service(self):
         a, b = _port(), _port()
         path = _sock("r3")
         spec = [_tcp(a), _tcp(b), _unix(path)]
-        router = _spawn(_router_proc, (spec, "router-3"))
+        router = _spawn(_router_proc, (spec,))
         try:
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_tcp(a), "worker-shared", None))
+            service = _spawn(_routed_service_proc, (_tcp(a), "service-shared", None))
             try:
-                assert _rpc(_tcp(b), "worker-shared", "add", 1, 2, app_name="on-b") == 3
                 assert (
-                    _rpc(_unix(path), "worker-shared", "who", app_name="on-unix")
-                    == "worker-shared"
+                    _rpc(_tcp(b), "service-shared", "add", 1, 2, client_name="on-b")
+                    == 3
+                )
+                assert (
+                    _rpc(_unix(path), "service-shared", "who", client_name="on-unix")
+                    == "service-shared"
                 )
             finally:
-                quiet_kill(worker)
+                quiet_kill(service)
         finally:
             quiet_kill(router)
 
@@ -896,10 +896,10 @@ class TestRouterSharedMembership:
         port = _port()
         path = _sock("both")
         spec = [_tcp(port), _unix(path)]
-        router = _spawn(_router_proc, (spec, "router-both"))
+        router = _spawn(_router_proc, (spec,))
         try:
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_tcp(port), "worker-both", None))
+            service = _spawn(_routed_service_proc, (_tcp(port), "service-both", None))
             try:
                 from concurrent.futures import ThreadPoolExecutor
 
@@ -907,27 +907,27 @@ class TestRouterSharedMembership:
                     tcp = pool.submit(
                         _rpc,
                         _tcp(port),
-                        "worker-both",
+                        "service-both",
                         "add",
                         3,
                         4,
                         tls_ca=None,
-                        app_name="sim-tcp",
+                        client_name="sim-tcp",
                     )
                     unix = pool.submit(
                         _rpc,
                         _unix(path),
-                        "worker-both",
+                        "service-both",
                         "add",
                         5,
                         6,
                         tls_ca=None,
-                        app_name="sim-unix",
+                        client_name="sim-unix",
                     )
                     assert tcp.result(timeout=40) == 7
                     assert unix.result(timeout=40) == 11
             finally:
-                quiet_kill(worker)
+                quiet_kill(service)
         finally:
             quiet_kill(router)
 
@@ -1081,42 +1081,43 @@ class TestAllOrNothingStart:
         result = _isolated(_failed_service_start_threads, spec)
         assert "already occupied" in result["error"]
         assert result["worker_threads"] == []
+        assert result["running_threads"] == 3
         assert all(result["others_released"])
 
 
 class TestOneListenerLosesItsPeers:
     """Trouble on one listener must not leak into the others."""
 
-    def test_worker_killed_on_one_listener(self):
+    def test_service_killed_on_one_listener(self):
         a, b = _port(), _port()
         path = _sock("loss")
         spec = [_tcp(a), _tcp(b), _unix(path)]
-        router = _spawn(_router_proc, (spec, "router-loss"))
+        router = _spawn(_router_proc, (spec,))
         try:
             _wait_spec(spec)
-            on_a = _spawn(_worker_proc, (_tcp(a), "worker-on-a", None))
-            on_unix = _spawn(_worker_proc, (_unix(path), "worker-on-unix", None))
+            on_a = _spawn(_routed_service_proc, (_tcp(a), "service-on-a", None))
+            on_unix = _spawn(
+                _routed_service_proc, (_unix(path), "service-on-unix", None)
+            )
             client, conn = _connect(_tcp(b), "watcher-b")
             try:
-                conn.wait_for_members("worker-on-a", "worker-on-unix", timeout=20)
-                assert (
-                    conn.rpc(timeout=TIMEOUT, receiver="worker-on-unix").add(1, 1) == 2
-                )
+                conn.wait_for_services("service-on-a", "service-on-unix", timeout=20)
+                assert conn.rpc("service-on-unix", timeout=TIMEOUT).add(1, 1) == 2
 
                 on_unix.kill()
                 on_unix.join(5)
-                _wait_gone(conn, "worker-on-unix")
+                _wait_gone(conn, "service-on-unix")
 
-                assert "worker-on-a" in _members(conn)
-                assert conn.rpc(timeout=TIMEOUT, receiver="worker-on-a").add(2, 2) == 4
+                assert _offered(conn, "service-on-a")
+                assert conn.rpc("service-on-a", timeout=TIMEOUT).add(2, 2) == 4
                 # The listener whose only peer died keeps accepting.
                 assert (
                     _rpc(
                         _unix(path),
-                        "worker-on-a",
+                        "service-on-a",
                         "echo",
                         "still",
-                        app_name="late-unix",
+                        client_name="late-unix",
                     )
                     == "still"
                 )
@@ -1126,26 +1127,26 @@ class TestOneListenerLosesItsPeers:
         finally:
             quiet_kill(router)
 
-    def test_worker_comes_back_through_another_listener(self):
+    def test_service_comes_back_through_another_listener(self):
         a, b = _port(), _port()
         path = _sock("move")
         spec = [_tcp(a), _tcp(b), _unix(path)]
-        router = _spawn(_router_proc, (spec, "router-move"))
+        router = _spawn(_router_proc, (spec,))
         try:
             _wait_spec(spec)
             client, conn = _connect(_tcp(a), "watcher-a")
-            first = _spawn(_worker_proc, (_unix(path), "mover", None))
+            first = _spawn(_routed_service_proc, (_unix(path), "mover", None))
             second = None
             try:
-                conn.wait_for_members("mover", timeout=20)
-                assert conn.rpc(timeout=TIMEOUT, receiver="mover").who() == "mover"
+                conn.wait_for_services("mover", timeout=20)
+                assert conn.rpc("mover", timeout=TIMEOUT).who() == "mover"
                 first.kill()
                 first.join(5)
                 _wait_gone(conn, "mover")
 
-                second = _spawn(_worker_proc, (_tcp(b), "mover", None))
-                conn.wait_for_members("mover", timeout=20)
-                assert conn.rpc(timeout=TIMEOUT, receiver="mover").add(20, 22) == 42
+                second = _spawn(_routed_service_proc, (_tcp(b), "mover", None))
+                conn.wait_for_services("mover", timeout=20)
+                assert conn.rpc("mover", timeout=TIMEOUT).add(20, 22) == 42
             finally:
                 client.stop()
                 quiet_kill(first)
@@ -1171,10 +1172,13 @@ class TestOneListenerLosesItsPeers:
             finally:
                 quiet_kill(doomed)
             assert (
-                _rpc(_tcp(port), "svc-doomed", "add", 5, 5, app_name="survivor") == 10
+                _rpc(_tcp(port), "svc-doomed", "add", 5, 5, client_name="survivor")
+                == 10
             )
             assert (
-                _rpc(_unix(path), "svc-doomed", "echo", "again", app_name="next-unix")
+                _rpc(
+                    _unix(path), "svc-doomed", "echo", "again", client_name="next-unix"
+                )
                 == "again"
             )
         finally:
@@ -1184,19 +1188,19 @@ class TestOneListenerLosesItsPeers:
         a, b = _port(), _port()
         path = _sock("silent")
         spec = [_tcp(a), _tcp(b), _unix(path)]
-        router = _spawn(_router_proc, (spec, "router-silent"))
+        router = _spawn(_router_proc, (spec,))
         try:
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_tcp(b), "worker-silent", None))
+            service = _spawn(_routed_service_proc, (_tcp(b), "service-silent", None))
             idle = [socket.create_connection((HOST, a), timeout=5) for _ in range(32)]
             try:
                 began = time.monotonic()
-                assert _rpc(_unix(path), "worker-silent", "add", 3, 4) == 7
+                assert _rpc(_unix(path), "service-silent", "add", 3, 4) == 7
                 assert time.monotonic() - began < 20
             finally:
                 for sock in idle:
                     sock.close()
-                quiet_kill(worker)
+                quiet_kill(service)
             assert _accepts(_tcp(a))
         finally:
             quiet_kill(router)
@@ -1205,21 +1209,21 @@ class TestOneListenerLosesItsPeers:
         a, b = _port(), _port()
         path = _sock("junk")
         spec = [_tcp(a), _tcp(b), _unix(path)]
-        router = _spawn(_router_proc, (spec, "router-junk"))
+        router = _spawn(_router_proc, (spec,))
         try:
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_unix(path), "worker-junk", None))
+            service = _spawn(_routed_service_proc, (_unix(path), "service-junk", None))
             try:
                 for _ in range(5):
                     with socket.create_connection((HOST, a), timeout=5) as sock:
                         sock.sendall(os.urandom(4096))
-                assert _rpc(_tcp(b), "worker-junk", "echo", "clean") == "clean"
+                assert _rpc(_tcp(b), "service-junk", "echo", "clean") == "clean"
                 assert (
-                    _rpc(_tcp(a), "worker-junk", "add", 6, 6, app_name="after-junk")
+                    _rpc(_tcp(a), "service-junk", "add", 6, 6, client_name="after-junk")
                     == 12
                 )
             finally:
-                quiet_kill(worker)
+                quiet_kill(service)
         finally:
             quiet_kill(router)
 
@@ -1232,37 +1236,38 @@ class TestOneListenerLosesItsPeers:
         try:
             assert started.wait(20)
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_unix(path), "worker-unlinked", None))
+            service = _spawn(
+                _routed_service_proc, (_unix(path), "service-unlinked", None)
+            )
             try:
                 client, conn = _connect(_tcp(port), "watcher-unlinked")
                 try:
-                    conn.wait_for_members("worker-unlinked", timeout=20)
+                    conn.wait_for_services("service-unlinked", timeout=20)
                     os.unlink(path)
-                    # The worker's established connection is unaffected while
+                    # The service's established connection is unaffected while
                     # the path is gone, and the listener binds the path again.
+                    assert conn.rpc("service-unlinked", timeout=TIMEOUT).add(7, 8) == 15
                     assert (
-                        conn.rpc(timeout=TIMEOUT, receiver="worker-unlinked").add(7, 8)
-                        == 15
-                    )
-                    assert (
-                        _rpc(_tcp(port), "worker-unlinked", "who", app_name="new-tcp")
-                        == "worker-unlinked"
+                        _rpc(
+                            _tcp(port), "service-unlinked", "who", client_name="new-tcp"
+                        )
+                        == "service-unlinked"
                     )
                     _wait_accepts(_unix(path))
                     assert (
                         _rpc(
                             _unix(path),
-                            "worker-unlinked",
+                            "service-unlinked",
                             "echo",
                             "back",
-                            app_name="new-unix",
+                            client_name="new-unix",
                         )
                         == "back"
                     )
                 finally:
                     client.stop()
             finally:
-                quiet_kill(worker)
+                quiet_kill(service)
             stop.set()
             router.join(15)
             assert router.exitcode == 0
@@ -1275,11 +1280,11 @@ class TestOneListenerLosesItsPeers:
         port = _port()
         path = _sock("held")
         spec = [_tcp(port), _unix(path)]
-        router = _spawn(_router_proc, (spec, "router-held"))
+        router = _spawn(_router_proc, (spec,))
         holder = None
         try:
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_tcp(port), "worker-held", None))
+            service = _spawn(_routed_service_proc, (_tcp(port), "service-held", None))
             try:
                 os.unlink(path)
                 holder = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1309,7 +1314,9 @@ class TestOneListenerLosesItsPeers:
                     taken.close()
                 # The server kept its other listener and did not steal the path.
                 assert (
-                    _rpc(_tcp(port), "worker-held", "add", 1, 2, app_name="held-tcp")
+                    _rpc(
+                        _tcp(port), "service-held", "add", 1, 2, client_name="held-tcp"
+                    )
                     == 3
                 )
                 holder.close()
@@ -1319,15 +1326,15 @@ class TestOneListenerLosesItsPeers:
                 assert (
                     _rpc(
                         _unix(path),
-                        "worker-held",
+                        "service-held",
                         "echo",
                         "restored",
-                        app_name="held-unix",
+                        client_name="held-unix",
                     )
                     == "restored"
                 )
             finally:
-                quiet_kill(worker)
+                quiet_kill(service)
         finally:
             if holder is not None:
                 holder.close()
@@ -1339,18 +1346,18 @@ class TestOneListenerLosesItsPeers:
         spec = [_tcp(a), _tcp(b), _unix(path)]
         started, stop = mp.Event(), mp.Event()
         router = _spawn(_router_until, (spec, started, stop))
-        workers = []
+        services = []
         idle = []
         try:
             assert started.wait(20)
             _wait_spec(spec)
-            workers = [
-                _spawn(_worker_proc, (endpoint, f"busy-{i}", None))
+            services = [
+                _spawn(_routed_service_proc, (endpoint, f"busy-{i}", None))
                 for i, endpoint in enumerate(spec)
             ]
             client, conn = _connect(_tcp(a), "busy-watcher")
             try:
-                conn.wait_for_members("busy-0", "busy-1", "busy-2", timeout=20)
+                conn.wait_for_services("busy-0", "busy-1", "busy-2", timeout=20)
             finally:
                 client.stop()
             idle = [socket.create_connection((HOST, b), timeout=5) for _ in range(4)]
@@ -1364,39 +1371,35 @@ class TestOneListenerLosesItsPeers:
         finally:
             for sock in idle:
                 sock.close()
-            for worker in workers:
-                quiet_kill(worker)
+            for service in services:
+                quiet_kill(service)
             stop.set()
             quiet_kill(router)
 
 
 class TestAsync:
-    def test_async_unix_client_calls_tcp_worker(self):
+    def test_async_unix_client_calls_tcp_service(self):
         port = _port()
         path = _sock("aio")
         spec = [_tcp(port), _unix(path)]
-        router = _spawn(_router_proc, (spec, "router-aio"))
+        router = _spawn(_router_proc, (spec,))
         try:
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_tcp(port), "worker-aio", None))
+            service = _spawn(_routed_service_proc, (_tcp(port), "service-aio", None))
             try:
 
                 async def main():
                     from daffi import UnixTransport
                     from daffi.aio import AsyncClient
 
-                    client = AsyncClient(
-                        app_name="aio-caller",
-                        transport=UnixTransport(path),
-                        runtime=active_runtime(),
+                    client = AsyncClient()
+                    conn = await client.connect(
+                        UnixTransport(path), runtime=active_runtime()
                     )
-                    conn = await client.connect()
                     try:
-                        await conn.wait_for_members("worker-aio", timeout=20)
+                        await conn.wait_for_services("service-aio", timeout=20)
                         assert (
-                            await conn.rpc(timeout=TIMEOUT, receiver="worker-aio").add(
-                                9, 8
-                            )
+                            await conn.rpc("service-aio", timeout=TIMEOUT).add(9, 8)
                             == 17
                         )
                     finally:
@@ -1404,7 +1407,7 @@ class TestAsync:
 
                 asyncio.run(main())
             finally:
-                quiet_kill(worker)
+                quiet_kill(service)
         finally:
             quiet_kill(router)
 
@@ -1419,15 +1422,16 @@ class TestAsync:
                 from daffi import TCPTransport
                 from daffi.aio import AsyncClient
 
-                client = AsyncClient(
-                    app_name="aio-svc",
-                    transport=TCPTransport(HOST, b),
-                    runtime=active_runtime(),
+                client = AsyncClient()
+                conn = await client.connect(
+                    TCPTransport(HOST, b), runtime=active_runtime()
                 )
-                conn = await client.connect()
                 try:
-                    await conn.wait_for_members("svc-aio", timeout=20)
-                    assert await conn.rpc(timeout=TIMEOUT).echo("async") == "async"
+                    await conn.wait_for_services("svc-aio", timeout=20)
+                    assert (
+                        await conn.rpc("svc-aio", timeout=TIMEOUT).echo("async")
+                        == "async"
+                    )
                 finally:
                     await client.stop()
 
@@ -1443,30 +1447,32 @@ class TestAsync:
         try:
             _wait_spec(spec)
             assert (
-                _rpc(_unix(path), "svc-async-bind", "add", 4, 6, app_name="c-unix")
+                _rpc(_unix(path), "svc-async-bind", "add", 4, 6, client_name="c-unix")
                 == 10
             )
             assert (
-                _rpc(_tcp(port), "svc-async-bind", "who", app_name="c-tcp")
+                _rpc(_tcp(port), "svc-async-bind", "who", client_name="c-tcp")
                 == "svc-async-bind"
             )
         finally:
             quiet_kill(proc)
 
-    def test_async_router_shares_membership(self):
+    def test_async_router_shares_services(self):
         a, b = _port(), _port()
         spec = [_tcp(a), _tcp(b)]
-        router = _spawn(_async_router_proc, (spec, "router-async-bind"))
+        router = _spawn(_async_router_proc, (spec,))
         try:
             _wait_spec(spec)
-            worker = _spawn(_worker_proc, (_tcp(a), "worker-on-a", None))
+            service = _spawn(_routed_service_proc, (_tcp(a), "service-on-a", None))
             try:
                 assert (
-                    _rpc(_tcp(b), "worker-on-a", "echo", "via-b", app_name="client-b")
+                    _rpc(
+                        _tcp(b), "service-on-a", "echo", "via-b", client_name="client-b"
+                    )
                     == "via-b"
                 )
             finally:
-                quiet_kill(worker)
+                quiet_kill(service)
         finally:
             quiet_kill(router)
 
@@ -1512,7 +1518,7 @@ class TestTlsOnEveryListener:
                     11,
                     31,
                     tls_ca=str(cert),
-                    app_name="tls-b",
+                    client_name="tls-b",
                 )
                 == 42
             )
@@ -1523,7 +1529,7 @@ class TestTlsOnEveryListener:
                     "echo",
                     "locked",
                     tls_ca=str(cert),
-                    app_name="tls-a",
+                    client_name="tls-a",
                 )
                 == "locked"
             )

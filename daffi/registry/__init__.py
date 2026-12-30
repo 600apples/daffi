@@ -1,7 +1,5 @@
 """
-daffi.registry — public decorator API for registering callbacks and aliases.
+daffi.registry — decorators for the methods of a service.
 """
 
-from daffi.registry._alias import alias
 from daffi.registry._local import local
-from daffi.registry._callback import callback

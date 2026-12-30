@@ -3,13 +3,13 @@ End-to-end regression tests for the fourth review round (sync layer).
 
 Each test fails on the behaviour that used to happen:
 
-* ``cast()`` to two or more peers waited on executor threads, so an inline
-  callback that cast to peers of the same process froze the shared poller
-  and nobody answered;
-* ``wait_for_members()`` from an inline callback slept on the poller, the
-  only thread that refreshes the member list, and never returned;
+* a call to two or more peers waited on executor threads, so a callback that
+  broadcast to peers of the same process froze the shared poller and nobody
+  answered;
+* waiting for a peer from a callback slept on the poller, the only thread
+  that refreshes the member list, and never returned;
 * one peer that left between the member lookup and the send aborted the
-  whole ``cast()`` instead of being reported for that peer;
+  whole ``broadcast()`` instead of being reported for that peer;
 * a disconnect while ``Client.join()`` was parked stopped the client, so
   ``join()`` could not reconnect as documented;
 * ``connect()`` failing after the native connection was made (out of file
@@ -55,73 +55,84 @@ def _run_script(source: str, timeout: float = 60) -> tuple[int, str]:
 
 
 def _mesh_script(port: int, body: str) -> str:
-    """A Router and clients A, B, C, D in one process; *body* runs on D."""
+    """A Router, a service ``relay`` that makes calls, two copies of a service
+    ``leaf``, and a client ``conn``, all in one process; *body* calls from
+    ``conn``."""
     rt = active_runtime()
     return f"""
 import threading, time
-from daffi import Client, Router, TCPTransport, callback, dfcore
+from daffi import Client, Router, SerdeFormat, Service, TCPTransport, dfcore
 dfcore.setRuntime({rt!r})
-conns = {{}}
+transport = TCPTransport("127.0.0.1", {port})
+nodes = []
 
-@callback
+def connect_client():
+    client = Client()
+    nodes.append(client)
+    return client.connect(transport, runtime={rt!r})
+
+def connect_service(service, serdes):
+    # Services with the same settings would share one connection: different
+    # serdes make each of them a peer of its own.
+    service.connect_to_router(transport, serdes=serdes, runtime={rt!r})
+    nodes.append(service)
+
 def leaf():
     return "leaf"
 
-@callback
 def fan():
-    return conns["A"].cast(timeout=10, receiver=["B", "C"]).leaf()
+    return sorted(relay_conn.broadcast("leaf", timeout=10).leaf().values())
 
-@callback
-def await_member(name):
-    conns["A"].wait_for_members(name, timeout=10)
+def await_service(name):
+    relay_conn.wait_for_services(name, timeout=10)
     return "seen"
 
-router = Router(transport=TCPTransport("127.0.0.1", {port}), runtime={rt!r})
-router.start()
-clients = []
-def join_mesh(name):
-    client = Client(app_name=name, transport=TCPTransport("127.0.0.1", {port}), runtime={rt!r})
-    conns[name] = client.connect()
-    clients.append(client)
-for name in ("A", "B", "C", "D"):
-    join_mesh(name)
-conns["D"].wait_for_members("A", "B", "C", timeout=10)
+router = Router()
+router.start(transport, runtime={rt!r})
+relay_conn = connect_client()
+connect_service(Service("relay", callbacks=[fan, await_service]), SerdeFormat.ALL)
+connect_service(Service("leaf", callbacks=[leaf]), SerdeFormat.SAFE)
+connect_service(Service("leaf", callbacks=[leaf]), [SerdeFormat.MSGPACK])
+conn = connect_client()
+conn.wait_for_services("relay", "leaf", timeout=10)
 {body}
-for client in clients:
-    client.stop()
+for node in nodes:
+    node.stop()
 router.stop()
 """
 
 
 class TestCallbacksThatWait:
-    def test_cast_from_a_callback_to_peers_of_the_same_process(self, free_port):
+    def test_broadcast_from_a_callback_to_peers_of_the_same_process(self, free_port):
         code, output = _run_script(
             _mesh_script(
                 free_port,
                 """
 started = time.monotonic()
-result = conns["D"].rpc(timeout=30, receiver="A").fan()
+result = conn.rpc("relay", timeout=30).fan()
 print("took", round(time.monotonic() - started, 2), flush=True)
-print("result", sorted(result.items()), flush=True)
+print("result", result, flush=True)
 """,
             )
         )
         assert code == 0, output
-        assert "result [('B', 'leaf'), ('C', 'leaf')]" in output, output
+        assert "result ['leaf', 'leaf']" in output, output
         assert float(output.split("took ")[1].split()[0]) < 5, output
 
-    def test_wait_for_members_from_a_callback(self, free_port):
+    def test_wait_for_services_from_a_callback(self, free_port):
         code, output = _run_script(
             _mesh_script(
                 free_port,
                 """
 answer = []
 caller = threading.Thread(
-    target=lambda: answer.append(conns["D"].rpc(timeout=30, receiver="A").await_member("late"))
+    target=lambda: answer.append(conn.rpc("relay", timeout=30).await_service("late"))
 )
 caller.start()
 time.sleep(0.5)
-join_mesh("late")
+connect_service(
+    Service("late", callbacks=[leaf]), [SerdeFormat.MSGPACK, SerdeFormat.JSON]
+)
 caller.join(30)
 print("answer", answer, flush=True)
 """,
@@ -131,34 +142,40 @@ print("answer", answer, flush=True)
         assert "answer ['seen']" in output, output
 
 
-def test_cast_reports_a_missing_peer_and_still_calls_the_others(free_port):
+def test_broadcast_reports_a_missing_peer_and_still_calls_the_others(free_port):
     code, output = _run_script(
         _mesh_script(
             free_port,
             """
-result = conns["D"].cast(timeout=10, receiver=["B", "nobody", "C"]).leaf()
-print("B", result["B"], "C", result["C"], flush=True)
-print("nobody", type(result["nobody"]).__name__, "ReceiverNotFound" in str(result["nobody"]), flush=True)
+from daffi import _rpc_proxy
+lookup = _rpc_proxy.nodes_offering
+
+def with_one_that_has_left(*args):
+    first, second = lookup(*args)
+    return [first, "gone", second]
+
+_rpc_proxy.nodes_offering = with_one_that_has_left
+result = conn.broadcast("leaf", timeout=10).leaf()
+gone = result.pop("gone")
+print("others", sorted(result.values()), flush=True)
+print("gone", type(gone).__name__, "ReceiverNotFound" in str(gone), flush=True)
 """,
         )
     )
     assert code == 0, output
-    assert "B leaf C leaf" in output, output
-    assert "nobody TransmissionFailure True" in output, output
+    assert "others ['leaf', 'leaf']" in output, output
+    assert "gone TransmissionFailure True" in output, output
 
 
 def test_join_reconnects_after_a_disconnect(free_port):
     """The router goes away while join() is parked and comes back."""
     from daffi import Client, Router, TCPTransport
 
-    router = Router(transport=TCPTransport(HOST, free_port), runtime=active_runtime())
-    router.start()
-    client = Client(
-        app_name="rejoiner",
-        transport=TCPTransport(HOST, free_port),
-        runtime=active_runtime(),
-    )
-    client.connect()
+    transport = TCPTransport(HOST, free_port)
+    router = Router()
+    router.start(transport, runtime=active_runtime())
+    client = Client()
+    client.connect(transport, runtime=active_runtime())
     back = threading.Event()
     real_reconnect = client._try_reconnect
 
@@ -188,10 +205,8 @@ def test_join_reconnects_after_a_disconnect(free_port):
         while not client._disconnected and time.monotonic() < deadline:
             time.sleep(0.01)
         assert client._disconnected, "the client never saw the router go"
-        router2 = Router(
-            transport=TCPTransport(HOST, free_port), runtime=active_runtime()
-        )
-        router2.start()
+        router2 = Router()
+        router2.start(transport, runtime=active_runtime())
         back.set()
         joiner.join(20)
         assert outcome == ["returned"], outcome
@@ -206,13 +221,20 @@ def test_join_reconnects_after_a_disconnect(free_port):
 
 
 def test_connect_failing_part_way_can_be_retried(free_port, monkeypatch):
-    from daffi import Client, Router, TCPTransport
+    from daffi import Client, Router, Service, TCPTransport
     from daffi import _task_dispatcher
     from daffi._task_dispatcher import shared_dispatcher
 
-    router = Router(transport=TCPTransport(HOST, free_port), runtime=active_runtime())
-    router.start()
-    shared_dispatcher()
+    transport = TCPTransport(HOST, free_port)
+    router = Router()
+    router.start(transport, runtime=active_runtime())
+    service = Service("steady")
+
+    @service.callback
+    def ping():
+        return "pong"
+
+    service.connect_to_router(transport, runtime=active_runtime())
     real_wakeup = _task_dispatcher.WakeupFd
     opened: list = []
 
@@ -230,22 +252,19 @@ def test_connect_failing_part_way_can_be_retried(free_port, monkeypatch):
         opened.append(channel)
         return channel
 
-    client = Client(
-        app_name="half-connected",
-        transport=TCPTransport(HOST, free_port),
-        runtime=active_runtime(),
-    )
+    client = Client()
     try:
         monkeypatch.setattr(_task_dispatcher, "WakeupFd", out_of_fds)
         with pytest.raises(OSError, match="Too many open files"):
-            client.connect()
+            client.connect(transport, runtime=active_runtime())
         monkeypatch.setattr(_task_dispatcher, "WakeupFd", real_wakeup)
         assert client._conn_num is None
         assert opened and all(channel.closed for channel in opened)
         assert client not in shared_dispatcher().connections
 
-        conn = client.connect()
-        conn.wait_for_members("half-connected", timeout=10)
+        conn = client.connect(transport, runtime=active_runtime())
+        assert conn.rpc("steady", timeout=10).ping() == "pong"
     finally:
         client.stop()
+        service.stop()
         router.stop()

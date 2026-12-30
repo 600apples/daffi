@@ -3,14 +3,14 @@ daffi workers benchmark — thread-pool throughput (sequential & concurrent).
 
 Compares two execution modes side by side:
 
-  baseline      workers=1 (inline, single-threaded)
-  threads ×4    workers=4 (thread pool)
+  baseline      workers=1 (one thread: calls run one after another)
+  threads ×4    workers=4 (four threads of the service)
 
 Two topologies:
   Direct     — Client → Service
-  Via Router — Client → Router → Worker
+  Via Router — Client → Router → Service
 
-Two callback types:
+Two methods:
   echo       (I/O-bound proxy: negligible compute, measures pure RPC overhead)
   cpu_work   (CPU-bound: sum-of-squares loop, exercises GIL contention)
 
@@ -48,10 +48,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 TIMEOUT = 30
-N_SEQ = 2_000  # sequential calls per (mode × serde × callback) cell
+N_SEQ = 2_000  # sequential calls per (mode × serde × method) cell
 N_CONC = 200  # concurrent calls per burst
-N_BURST = 5  # bursts per (mode × serde × callback) cell
+N_BURST = 5  # bursts per (mode × serde × method) cell
 N_THREADS = 16  # caller threads per burst
 CPU_N = 500  # argument passed to cpu_work(n)
 
@@ -102,10 +103,6 @@ def _silence(runtime: str) -> None:
     from daffi import dfcore
 
     dfcore.setRuntime(runtime)
-    from daffi.registry._executor_registry import EXECUTOR_REGISTRY
-
-    EXECUTOR_REGISTRY.subscribers.clear()
-    EXECUTOR_REGISTRY.registry.clear()
 
 
 def _quiet_stop(fn, *args) -> None:
@@ -128,23 +125,19 @@ def _quiet_stop(fn, *args) -> None:
 
 def _proc_service(runtime: str, port: int, workers: int) -> None:
     _silence(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    @callback
+    @svc.callback
     def cpu_work(n: int) -> int:
         return sum(i * i for i in range(n))
 
-    svc = Service(
-        app_name="bench-svc",
-        workers=workers,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), workers=workers, runtime=runtime)
     svc.join()
 
 
@@ -152,40 +145,36 @@ def _proc_router(runtime: str, port: int) -> None:
     _silence(runtime)
     from daffi import Router, TCPTransport
 
-    r = Router(
-        app_name="bench-router", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    r.start()
+    r = Router()
+    r.start(TCPTransport(HOST, port), runtime=runtime)
     r.join()
 
 
-def _proc_worker(runtime: str, port: int, workers: int) -> None:
+def _proc_routed_service(runtime: str, port: int, workers: int) -> None:
     _silence(runtime)
     import time as _t
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    @callback
+    @service.callback
     def cpu_work(n: int) -> int:
         return sum(i * i for i in range(n))
 
-    client = Client(
-        app_name="bench-worker",
-        workers=workers,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
+    service.connect_to_router(
+        TCPTransport(HOST, port), workers=workers, runtime=runtime
     )
-    client.connect()
     try:
         while True:
             _t.sleep(1)
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        client.stop()
+        service.stop()
 
 
 # ── benchmark kernel ──────────────────────────────────────────────────────────
@@ -211,13 +200,9 @@ def _bench(
     cpu_arg = CPU_N
     arg = wire if cb_name == "echo" else cpu_arg
 
-    client = Client(
-        app_name=f"bench-caller-{label}",
-        transport=TCPTransport(HOST, port),
-        runtime=active_runtime(),
-    )
-    conn = client.connect()
-    proxy = conn.rpc(timeout=TIMEOUT, serde=serde_int)
+    client = Client()
+    conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+    proxy = conn.rpc(SERVICE, timeout=TIMEOUT, serde=serde_int)
 
     # warm up
     for _ in range(10):
@@ -311,7 +296,7 @@ def run_router(
     )
     rproc.start()
     wproc = mp.Process(
-        target=_proc_worker,
+        target=_proc_routed_service,
         args=(active_runtime(), port, workers),
         daemon=True,
     )
@@ -379,7 +364,7 @@ def main() -> None:
         print(f"  cpu_work argument n={CPU_N}  |  host: {HOST}\n")
 
         for serde_int, serde_name in serde_modes:
-            # OPAQUE sends raw bytes without type info — typed callbacks like
+            # OPAQUE sends raw bytes without type info — typed methods like
             # cpu_work(n: int) would receive a string/bytes and fail.  Only
             # test OPAQUE with echo, which is type-agnostic.
             callbacks = ["echo"] if serde_name == "OPAQUE" else CALLBACKS

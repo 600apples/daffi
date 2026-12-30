@@ -295,7 +295,10 @@ def main() -> None:
                 f"Metadata-Version: 2.3\n"
                 f"Name: daffi\n"
                 f"Version: {version}\n"
-                f"Summary: Lightweight inter-process RPC framework\n"
+                f"Summary: Daffi is a lightweight, high-performance inter-process "
+                f"communication framework powered by a compiled native core. "
+                f"Connect Python applications, distribute workloads, and exchange "
+                f"data with exceptional speed and minimal overhead.\n"
                 f"Requires-Python: >={py_maj}.{py_min}\n"
             ).encode(),
         )

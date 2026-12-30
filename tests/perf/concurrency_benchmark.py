@@ -7,17 +7,18 @@ Scenarios
    All clients connect concurrently then simultaneously fire CALLS_PER_CLIENT
    rpc() calls each.
 
-2. N_CLIENTS clients → 1 Router → 1 Worker (1 thread)
+2. N_CLIENTS clients → 1 Router → 1 Service (1 thread)
    Same load, but routed through an intermediate Router (one extra hop).
 
-3. N_CALLERS callers → 1 Router → N_WORKERS Workers  (cast broadcast)
-   Each caller issues CASTS_PER_CALLER cast() calls that fan out to all workers.
-   N_WORKERS is kept modest (50) because each worker is a separate OS process;
+3. N_CALLERS callers → 1 Router → N_COPIES copies of one Service  (broadcast)
+   Each caller issues BROADCASTS_PER_CALLER broadcast() calls that fan out to
+   all copies.
+   N_COPIES is kept modest (50) because each copy is a separate OS process;
    200+ processes saturate the system before the Python GIL becomes the limit.
 
-4. N_CLIENTS clients → 1 Router → 1 Worker (HEAVY_WORKERS threads)
-   Same topology as scenario 2 but the single worker process runs a large
-   thread pool.  Measures how call throughput scales with handler concurrency
+4. N_CLIENTS clients → 1 Router → 1 Service (HEAVY_WORKERS threads)
+   Same topology as scenario 2 but the single service process has many
+   worker threads.  Measures how call throughput scales with handler concurrency
    when routing is in the mix.
 
 5. N_CLIENTS clients → 1 Service (HEAVY_WORKERS workers)
@@ -58,11 +59,11 @@ from typing import Optional
 N_CLIENTS = 200  # scenario 1 & 2 — concurrent callers
 CALLS_PER_CLIENT = 1_000  # rpc() calls per client
 
-N_WORKERS = 50  # scenario 3 — concurrent workers (separate processes)
-N_CALLERS = 3  # scenario 3 — callers issuing casts
-CASTS_PER_CALLER = 100  # cast() calls per caller
+N_COPIES = 50  # scenario 3 — copies of the service (separate processes)
+N_CALLERS = 3  # scenario 3 — callers issuing broadcasts
+BROADCASTS_PER_CALLER = 100  # broadcast() calls per caller
 
-HEAVY_WORKERS = 200  # scenario 4 & 5 — handler threads inside one worker/service
+HEAVY_WORKERS = 200  # scenario 4 & 5 — handler threads inside one service
 
 LEAK_CALLERS = 100  # scenario 6 — concurrent callers for leak/resource test
 LEAK_WORKERS = 100  # scenario 6 — worker thread pool size (must be ≥ LEAK_CALLERS)
@@ -72,8 +73,9 @@ LEAK_CALL_DELAY_S = 0.01  # scenario 6 — min sleep between calls per caller (1
 
 WARMUP_CALLS = 3  # warm-up calls per client before measurement
 TIMEOUT = 60  # per-call timeout (seconds) — generous for heavy load
-CAST_TIMEOUT = 120  # per-cast timeout
+BROADCAST_TIMEOUT = 120  # per-broadcast timeout
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 
 PAYLOAD = {"x": 42, "msg": "hello"}  # small, fast payload — we measure concurrency
 
@@ -139,19 +141,15 @@ SERVICE_WORKERS = 10  # thread-pool size for the Service in scenarios 1
 
 def _proc_service(runtime: str, port: int) -> None:
     _silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="conc-service",
-        workers=SERVICE_WORKERS,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), workers=SERVICE_WORKERS, runtime=runtime)
     svc.join()
 
 
@@ -159,77 +157,66 @@ def _proc_router(runtime: str, port: int) -> None:
     _silence_subprocess(runtime)
     from daffi import Router, TCPTransport
 
-    router = Router(
-        app_name="conc-router", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    router.start()
+    router = Router()
+    router.start(TCPTransport(HOST, port), runtime=runtime)
     router.join()
 
 
-def _proc_worker(runtime: str, port: int, worker_id: int) -> None:
+def _proc_routed_service(runtime: str, port: int) -> None:
     _silence_subprocess(runtime)
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    client = Client(
-        app_name=f"worker-{worker_id:03d}",
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-    )
-    client.connect()
+    service.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
     try:
         while True:
             time.sleep(1)
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        client.stop()
+        service.stop()
 
 
-def _proc_heavy_worker(runtime: str, port: int, n_threads: int) -> None:
-    """Single worker process with a large thread-pool (scenario 4)."""
+def _proc_heavy_routed_service(runtime: str, port: int, n_threads: int) -> None:
+    """Single routed service with a large thread-pool (scenario 4)."""
     _silence_subprocess(runtime)
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    client = Client(
-        app_name="heavy-worker",
-        workers=n_threads,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
+    service.connect_to_router(
+        TCPTransport(HOST, port), workers=n_threads, runtime=runtime
     )
-    client.connect()
     try:
         while True:
             time.sleep(1)
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        client.stop()
+        service.stop()
 
 
 def _proc_heavy_service(runtime: str, port: int, n_threads: int) -> None:
     """Single Service with a large thread-pool (scenario 5)."""
     _silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="heavy-service",
-        workers=n_threads,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), workers=n_threads, runtime=runtime)
     svc.join()
 
 
@@ -289,12 +276,8 @@ def _rpc_load_proc(
     for i in range(n_clients):
         print(f"\r  Connecting clients… {i + 1}/{n_clients}", end="", flush=True)
         try:
-            client = Client(
-                app_name=f"caller-{i:03d}",
-                transport=TCPTransport(HOST, port),
-                runtime=runtime,
-            )
-            conn = client.connect()
+            client = Client()
+            conn = client.connect(TCPTransport(HOST, port), runtime=runtime)
             connected.append((client, conn))
         except Exception as exc:
             connect_errors += 1
@@ -316,7 +299,7 @@ def _rpc_load_proc(
 
     def _measure(client, conn, idx):
         try:
-            rpc = conn.rpc(timeout=TIMEOUT)
+            rpc = conn.rpc(SERVICE, timeout=TIMEOUT)
             for _ in range(WARMUP_CALLS):
                 rpc.echo(PAYLOAD)
             with lock:
@@ -375,15 +358,14 @@ def _rpc_load_proc(
     )
 
 
-def _cast_load_proc(
+def _broadcast_load_proc(
     runtime: str,
     port: int,
     n_callers: int,
-    n_casts: int,
-    n_workers: int,
+    n_broadcasts: int,
     result_file: str,
 ) -> None:
-    """Cast broadcast measurement subprocess for scenario 3."""
+    """Broadcast measurement subprocess for scenario 3."""
     import threading, time, os, logging, json
 
     devnull = os.open(os.devnull, os.O_WRONLY)
@@ -406,18 +388,14 @@ def _cast_load_proc(
             flush=True,
         )
         try:
-            c = Client(
-                app_name=f"caller-{i:03d}",
-                transport=TCPTransport(HOST, port),
-                runtime=runtime,
-            )
-            callers.append((c, c.connect()))
+            c = Client()
+            callers.append((c, c.connect(TCPTransport(HOST, port), runtime=runtime)))
         except Exception as exc:
             connect_errors += 1
             print(f"\n  [!] caller {i} failed: {exc}")
 
     if not callers:
-        _send({"wall": 0, "per_caller": [], "responses": 0, "casts_done": 0})
+        _send({"wall": 0, "per_caller": [], "responses": 0, "broadcasts_done": 0})
         return
     print(
         f"\r  Connected {len(callers)}/{n_callers} callers ({connect_errors} failed)   "
@@ -428,28 +406,28 @@ def _cast_load_proc(
     # Use a barrier with a 30-second timeout so a failing thread can't block others.
     barrier = threading.Barrier(len(callers), timeout=30)
 
-    def _cast_thread(client, conn, idx):
+    def _broadcast_thread(client, conn, idx):
         import traceback as _tb
 
         try:
             for _ in range(2):
-                conn.cast(timeout=CAST_TIMEOUT).echo(PAYLOAD)
+                conn.broadcast(SERVICE, timeout=BROADCAST_TIMEOUT).echo(PAYLOAD)
             barrier.wait()
             t0 = time.perf_counter()
             total_resp = 0
-            for _ in range(n_casts):
-                res = conn.cast(timeout=CAST_TIMEOUT).echo(PAYLOAD)
+            for _ in range(n_broadcasts):
+                res = conn.broadcast(SERVICE, timeout=BROADCAST_TIMEOUT).echo(PAYLOAD)
                 total_resp += len(res)
             elapsed = time.perf_counter() - t0
             client.stop()
             results[idx] = (elapsed, total_resp)
         except Exception as exc:
-            print(f"  [!] cast thread {idx}: {exc}", flush=True)
+            print(f"  [!] broadcast thread {idx}: {exc}", flush=True)
             _tb.print_exc()
             errors.append((idx, exc))
 
     threads = [
-        threading.Thread(target=_cast_thread, args=(c, conn, i), daemon=False)
+        threading.Thread(target=_broadcast_thread, args=(c, conn, i), daemon=False)
         for i, (c, conn) in enumerate(callers)
     ]
     for t in threads:
@@ -457,7 +435,7 @@ def _cast_load_proc(
 
     t0_wall = time.perf_counter()
     for t in threads:
-        t.join(timeout=CAST_TIMEOUT * n_casts + 120)
+        t.join(timeout=BROADCAST_TIMEOUT * n_broadcasts + 120)
     wall = time.perf_counter() - t0_wall
 
     if errors:
@@ -465,13 +443,13 @@ def _cast_load_proc(
 
     per_caller = [r[0] for r in results if r is not None]
     responses = sum(r[1] for r in results if r is not None)
-    casts_done = len(per_caller) * n_casts
+    broadcasts_done = len(per_caller) * n_broadcasts
     _send(
         {
             "wall": wall,
             "per_caller": per_caller,
             "responses": responses,
-            "casts_done": casts_done,
+            "broadcasts_done": broadcasts_done,
         }
     )
 
@@ -524,8 +502,8 @@ def run_scenario_1() -> None:
 
 
 def run_scenario_2() -> None:
-    """200 clients → 1 Router → 1 Worker."""
-    label = f"Scenario 2 — {N_CLIENTS} clients → Router → 1 Worker"
+    """200 clients → 1 Router → 1 Service."""
+    label = f"Scenario 2 — {N_CLIENTS} clients → Router → 1 Service"
     print(f"\n{'='*60}")
     print(f"  {label}")
     print(
@@ -542,30 +520,30 @@ def run_scenario_2() -> None:
         ),
         daemon=True,
     )
-    worker_proc = mp.Process(
-        target=_proc_worker, args=(active_runtime(), port, 0), daemon=True
+    service_proc = mp.Process(
+        target=_proc_routed_service, args=(active_runtime(), port), daemon=True
     )
     router_proc.start()
     try:
         _wait_for_port(port)
-        worker_proc.start()
-        time.sleep(0.5)
+        service_proc.start()
+        _wait_for_copies(port, 1, timeout=30)
         _run_rpc_scenario(label, port, N_CLIENTS, CALLS_PER_CLIENT)
     finally:
-        _quiet_kill(worker_proc)
+        _quiet_kill(service_proc)
         _quiet_kill(router_proc)
 
 
 def run_scenario_3() -> None:
-    """3 callers → 1 Router → 200 Workers (cast broadcast)."""
-    total_casts = N_CALLERS * CASTS_PER_CALLER
-    total_messages = total_casts * N_WORKERS
-    label = f"Scenario 3 — {N_CALLERS} callers → Router → {N_WORKERS} Workers (cast)"
+    """3 callers → 1 Router → N_COPIES copies of one Service (broadcast)."""
+    total_broadcasts = N_CALLERS * BROADCASTS_PER_CALLER
+    total_messages = total_broadcasts * N_COPIES
+    label = f"Scenario 3 — {N_CALLERS} callers → Router → {N_COPIES} copies of Service (broadcast)"
     print(f"\n{'='*60}")
     print(f"  {label}")
-    print(f"  {CASTS_PER_CALLER} cast() calls per caller")
+    print(f"  {BROADCASTS_PER_CALLER} broadcast() calls per caller")
     print(
-        f"  Total fan-out messages: {total_messages:,}  ({total_casts} casts × {N_WORKERS} workers)"
+        f"  Total fan-out messages: {total_messages:,}  ({total_broadcasts} broadcasts × {N_COPIES} copies)"
     )
     print(f"{'='*60}")
 
@@ -579,54 +557,55 @@ def run_scenario_3() -> None:
         daemon=True,
     )
     router_proc.start()
-    worker_procs: list[mp.Process] = []
+    service_procs: list[mp.Process] = []
     try:
         _wait_for_port(port)
 
-        print(f"  Starting {N_WORKERS} workers…", end="", flush=True)
-        for i in range(N_WORKERS):
+        print(f"  Starting {N_COPIES} copies…", end="", flush=True)
+        for i in range(N_COPIES):
             p = mp.Process(
-                target=_proc_worker, args=(active_runtime(), port, i), daemon=True
+                target=_proc_routed_service, args=(active_runtime(), port), daemon=True
             )
             p.start()
-            worker_procs.append(p)
+            service_procs.append(p)
         print(" done")
 
-        # Wait for all workers to connect and register their callbacks.
-        print(f"  Waiting for {N_WORKERS} workers to register…", end="", flush=True)
-        _wait_for_workers(port, N_WORKERS, timeout=120)
+        # Wait for all copies to connect and announce their methods.
+        print(f"  Waiting for {N_COPIES} copies to register…", end="", flush=True)
+        _wait_for_copies(port, N_COPIES, timeout=120)
         print(" done")
 
         import tempfile, json, os as _os
 
         result_fd, result_path = tempfile.mkstemp(suffix=".json")
         _os.close(result_fd)
-        cast_proc = mp.Process(
-            target=_cast_load_proc,
+        broadcast_proc = mp.Process(
+            target=_broadcast_load_proc,
             args=(
                 active_runtime(),
                 port,
                 N_CALLERS,
-                CASTS_PER_CALLER,
-                N_WORKERS,
+                BROADCASTS_PER_CALLER,
                 result_path,
             ),
             daemon=True,
         )
-        cast_proc.start()
-        cast_proc.join(timeout=CAST_TIMEOUT * CASTS_PER_CALLER + 300)
-        if cast_proc.exitcode is None:
-            cast_proc.terminate()
-            print("  [!] cast subprocess timed out and was killed")
-        elif cast_proc.exitcode != 0:
-            print(f"  [!] cast subprocess exited with code {cast_proc.exitcode}")
+        broadcast_proc.start()
+        broadcast_proc.join(timeout=BROADCAST_TIMEOUT * BROADCASTS_PER_CALLER + 300)
+        if broadcast_proc.exitcode is None:
+            broadcast_proc.terminate()
+            print("  [!] broadcast subprocess timed out and was killed")
+        elif broadcast_proc.exitcode != 0:
+            print(
+                f"  [!] broadcast subprocess exited with code {broadcast_proc.exitcode}"
+            )
 
         r: dict = {}
         try:
             with open(result_path) as f:
                 r = json.load(f)
         except Exception:
-            print("  [!] no results from cast subprocess", flush=True)
+            print("  [!] no results from broadcast subprocess", flush=True)
         finally:
             try:
                 _os.unlink(result_path)
@@ -635,31 +614,31 @@ def run_scenario_3() -> None:
 
         per_caller = r.get("per_caller", [])
         actual_responses = r.get("responses", 0)
-        casts_done = r.get("casts_done", 0)
+        broadcasts_done = r.get("broadcasts_done", 0)
         wall = r.get("wall", 0)
 
         print(f"\n  ── {label}")
         print(f"     callers      : {N_CALLERS}")
-        print(f"     workers      : {N_WORKERS}")
-        print(f"     casts done   : {casts_done:,}")
+        print(f"     copies       : {N_COPIES}")
+        print(f"     broadcasts   : {broadcasts_done:,}")
         print(
             f"     responses    : {actual_responses:,}  (expected {total_messages:,})"
         )
         print(f"     wall time    : {wall:.3f} s")
-        if wall > 0 and casts_done:
-            print(f"     casts/s      : {casts_done / wall:,.1f}")
+        if wall > 0 and broadcasts_done:
+            print(f"     broadcasts/s : {broadcasts_done / wall:,.1f}")
             print(f"     messages/s   : {actual_responses / wall:,.0f}")
         avg_ms = sum(per_caller) / len(per_caller) * 1_000 if per_caller else 0
         print(f"     per-caller   : avg {avg_ms:.1f} ms total")
     finally:
-        for p in worker_procs:
+        for p in service_procs:
             _quiet_kill(p)
         _quiet_kill(router_proc)
 
 
 def run_scenario_4() -> None:
-    """N_CLIENTS clients → Router → 1 Worker with HEAVY_WORKERS threads."""
-    label = f"Scenario 4 — {N_CLIENTS} clients → Router → 1 Worker ({HEAVY_WORKERS} threads)"
+    """N_CLIENTS clients → Router → 1 Service with HEAVY_WORKERS threads."""
+    label = f"Scenario 4 — {N_CLIENTS} clients → Router → 1 Service ({HEAVY_WORKERS} threads)"
     print(f"\n{'='*70}")
     print(f"  {label}")
     print(
@@ -679,21 +658,21 @@ def run_scenario_4() -> None:
         ),
         daemon=True,
     )
-    worker_proc = mp.Process(
-        target=_proc_heavy_worker,
+    service_proc = mp.Process(
+        target=_proc_heavy_routed_service,
         args=(active_runtime(), port, HEAVY_WORKERS),
         daemon=True,
     )
     router_proc.start()
     try:
         _wait_for_port(port)
-        worker_proc.start()
-        print("  Waiting for heavy-worker to register…", end="", flush=True)
-        _wait_for_workers(port, 1, timeout=30)
+        service_proc.start()
+        print("  Waiting for the service to register…", end="", flush=True)
+        _wait_for_copies(port, 1, timeout=30)
         print(" done")
         _run_rpc_scenario(label, port, N_CLIENTS, CALLS_PER_CLIENT)
     finally:
-        _quiet_kill(worker_proc)
+        _quiet_kill(service_proc)
         _quiet_kill(router_proc)
 
 
@@ -719,7 +698,7 @@ def run_scenario_5() -> None:
     svc_proc.start()
     try:
         _wait_for_port(port)
-        time.sleep(0.5)  # let the service register its callbacks
+        time.sleep(0.5)  # let the service start
         _run_rpc_scenario(label, port, N_CLIENTS, CALLS_PER_CLIENT)
     finally:
         _quiet_kill(svc_proc)
@@ -767,12 +746,8 @@ def _proc_leak_loader(
     connected: list[tuple] = []
     for i in range(n_callers):
         try:
-            client = Client(
-                app_name=f"leak-{i:03d}",
-                transport=TCPTransport(HOST, port),
-                runtime=runtime,
-            )
-            conn = client.connect()
+            client = Client()
+            conn = client.connect(TCPTransport(HOST, port), runtime=runtime)
             connected.append((client, conn))
         except Exception as exc:
             if i < 5:
@@ -783,7 +758,7 @@ def _proc_leak_loader(
         return
 
     # Brief warmup before measurement starts.
-    rpc0 = connected[0][1].rpc(timeout=TIMEOUT)
+    rpc0 = connected[0][1].rpc(SERVICE, timeout=TIMEOUT)
     for _ in range(WARMUP_CALLS):
         try:
             rpc0.echo(PAYLOAD)
@@ -796,13 +771,13 @@ def _proc_leak_loader(
     stop_event = threading.Event()
 
     def _run(client, conn):
-        rpc = conn.rpc(timeout=TIMEOUT)
+        rpc = conn.rpc(SERVICE, timeout=TIMEOUT)
         lc = le = 0
         while not stop_event.is_set():
             try:
                 rpc.echo(PAYLOAD)
                 lc += 1
-                # Throttle so the worker never gets more than LEAK_WORKERS concurrent
+                # Throttle so the service never gets more than LEAK_WORKERS concurrent
                 # in-flight requests — prevents TCP-buffer overflow and write-timeout
                 # disconnects while still producing sustained, realistic load.
                 time.sleep(LEAK_CALL_DELAY_S)
@@ -818,7 +793,7 @@ def _proc_leak_loader(
             pass
 
     threads = [
-        threading.Thread(target=_run, args=(runtime, cl, conn), daemon=True)
+        threading.Thread(target=_run, args=(cl, conn), daemon=True)
         for cl, conn in connected
     ]
     for t in threads:
@@ -845,10 +820,10 @@ def run_scenario_leak(
 ) -> None:
     """Scenario 6 — long-running resource / memory-leak detection.
 
-    Topology:  n_callers callers → Router → 1 Worker (LEAK_WORKERS threads).
+    Topology:  n_callers callers → Router → 1 Service (LEAK_WORKERS threads).
 
     Runs for *duration_s* seconds (default 12 min) while sampling the RSS
-    (resident set size) of the router, worker and loader processes every
+    (resident set size) of the router, service and loader processes every
     *sample_interval_s* seconds.  At the end, prints:
 
     * A time-series table of RSS values (MB).
@@ -860,7 +835,7 @@ def run_scenario_leak(
         python3 tests/perf/concurrency_benchmark.py --leak
     """
     label = (
-        f"Scenario 6 — {n_callers} callers → Router → Worker ({LEAK_WORKERS} threads)"
+        f"Scenario 6 — {n_callers} callers → Router → Service ({LEAK_WORKERS} threads)"
         f"  [{duration_s / 60:.0f} min]"
     )
     max_calls_per_s = int(n_callers / LEAK_CALL_DELAY_S)
@@ -882,17 +857,17 @@ def run_scenario_leak(
         ),
         daemon=True,
     )
-    worker_proc = mp.Process(
-        target=_proc_heavy_worker,
+    service_proc = mp.Process(
+        target=_proc_heavy_routed_service,
         args=(active_runtime(), port, LEAK_WORKERS),
         daemon=True,
     )
     router_proc.start()
     try:
         _wait_for_port(port)
-        worker_proc.start()
-        print("  Waiting for worker to register…", end="", flush=True)
-        _wait_for_workers(port, 1, timeout=30)
+        service_proc.start()
+        print("  Waiting for the service to register…", end="", flush=True)
+        _wait_for_copies(port, 1, timeout=30)
         print(" done")
 
         q: mp.Queue = mp.Queue()
@@ -908,14 +883,14 @@ def run_scenario_leak(
 
         pids = {
             "router": router_proc.pid,
-            "worker": worker_proc.pid,
+            "service": service_proc.pid,
             "loader": load_proc.pid,
         }
         # samples[name] = list of (elapsed_s, rss_kb)
         samples: dict[str, list] = {name: [] for name in pids}
 
         col = 10
-        header = f"  {'Time':>8}  {'router MB':>{col}}  {'worker MB':>{col}}  {'loader MB':>{col}}"
+        header = f"  {'Time':>8}  {'router MB':>{col}}  {'service MB':>{col}}  {'loader MB':>{col}}"
         sep = f"  {'-'*8}  {'-'*col}  {'-'*col}  {'-'*col}"
         print(f"\n{header}")
         print(sep, flush=True)
@@ -931,7 +906,7 @@ def run_scenario_leak(
                 row_parts = []
                 proc_map = {
                     "router": router_proc,
-                    "worker": worker_proc,
+                    "service": service_proc,
                     "loader": load_proc,
                 }
                 for name, pid in pids.items():
@@ -962,7 +937,7 @@ def run_scenario_leak(
         print(sep)
 
         # Report any unexpected subprocess exits.
-        for name, proc in [("router", router_proc), ("worker", worker_proc)]:
+        for name, proc in [("router", router_proc), ("service", service_proc)]:
             if not proc.is_alive():
                 print(f"  [!] {name} process exited early (code={proc.exitcode})")
 
@@ -1031,41 +1006,33 @@ def run_scenario_leak(
             print(f"  [!] loader subprocess exited with code {load_proc.exitcode}")
 
     finally:
-        _quiet_kill(worker_proc)
+        _quiet_kill(service_proc)
         _quiet_kill(router_proc)
 
 
-def _wait_for_workers(port: int, n: int, timeout: float = 60) -> None:
-    """Block until at least *n* members with an 'echo' method are visible."""
+def _wait_for_copies(port: int, n: int, timeout: float = 60) -> None:
+    """Block until at least *n* nodes offer the service."""
     from daffi import Client, TCPTransport
-    from daffi._bindings import get_available_members
+    from daffi._bindings import get_available_members, invalidate_members
 
-    probe = Client(
-        app_name="probe-client",
-        transport=TCPTransport(HOST, port),
-        runtime=active_runtime(),
-    )
-    conn = probe.connect()  # noqa: F841 — just need the connection open
-    conn_num = probe._conn_num
-
+    probe = Client()
+    probe.connect(TCPTransport(HOST, port), runtime=active_runtime())
+    ready = 0
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        members = get_available_members(conn_num)
-        ready = sum(
-            1
-            for m in members
-            if "echo" in (m.get("methods") or [])
-            and m.get("name", "") != probe.app_name
-        )
-        if ready >= n:
-            probe.stop()
-            time.sleep(0.1)  # let Zig dispatcher null the slot before returning
-            return
-        time.sleep(0.2)
-
-    probe.stop()
-    time.sleep(0.1)
-    raise TimeoutError(f"Only {ready}/{n} workers registered after {timeout}s")
+    try:
+        while time.monotonic() < deadline:
+            invalidate_members(probe._conn_num)
+            ready = sum(
+                f"{SERVICE}.echo" in (node.get("methods") or [])
+                for node in get_available_members(probe._conn_num)
+            )
+            if ready >= n:
+                return
+            time.sleep(0.2)
+    finally:
+        probe.stop()
+        time.sleep(0.1)  # let Zig dispatcher null the slot before returning
+    raise TimeoutError(f"Only {ready}/{n} copies registered after {timeout}s")
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -1152,13 +1119,13 @@ def main(argv: Optional[list] = None) -> None:
                 f"  1. {N_CLIENTS} clients → Service (workers={SERVICE_WORKERS}),  {CALLS_PER_CLIENT} calls each"
             )
             print(
-                f"  2. {N_CLIENTS} clients → Router → 1 Worker,  {CALLS_PER_CLIENT} calls each"
+                f"  2. {N_CLIENTS} clients → Router → 1 Service,  {CALLS_PER_CLIENT} calls each"
             )
             print(
-                f"  3. {N_CALLERS} callers → Router → {N_WORKERS} Workers,  {CASTS_PER_CALLER} casts each"
+                f"  3. {N_CALLERS} callers → Router → {N_COPIES} copies of Service,  {BROADCASTS_PER_CALLER} broadcasts each"
             )
             print(
-                f"  4. {N_CLIENTS} clients → Router → 1 Worker ({HEAVY_WORKERS} threads),  {CALLS_PER_CLIENT} calls each"
+                f"  4. {N_CLIENTS} clients → Router → 1 Service ({HEAVY_WORKERS} threads),  {CALLS_PER_CLIENT} calls each"
             )
             print(
                 f"  5. {N_CLIENTS} clients → Service ({HEAVY_WORKERS} workers),  {CALLS_PER_CLIENT} calls each"
@@ -1175,7 +1142,7 @@ def main(argv: Optional[list] = None) -> None:
         if run_leak:
             print(f"leak scenario:")
             print(
-                f"  6. {LEAK_CALLERS} callers → Router → Worker ({LEAK_WORKERS} threads)"
+                f"  6. {LEAK_CALLERS} callers → Router → Service ({LEAK_WORKERS} threads)"
             )
             print(
                 f"     duration={LEAK_DURATION:.0f}s  sample_interval={LEAK_INTERVAL:.0f}s"

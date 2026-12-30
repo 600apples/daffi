@@ -6,17 +6,18 @@ and Enums.  Both sides must share the same class definitions (models.py).
 
 The async callback can await I/O (e.g. a database write) before returning.
 
-
 Run first, then run 2_client.py.
 """
 
 import asyncio
-from daffi import callback, TCPTransport
+from daffi import TCPTransport
 from daffi.aio import AsyncService
 from models import Order, OrderStatus
 
+service = AsyncService("orders")
 
-@callback
+
+@service.callback
 async def process_order(order: Order) -> Order:
     print(
         f"[service] processing order {order.order_id!r} "
@@ -28,12 +29,9 @@ async def process_order(order: Order) -> Order:
 
 
 async def main():
-    svc = AsyncService(
-        app_name="order-service", transport=TCPTransport("0.0.0.0", 5004)
-    )
-    await svc.start()
+    await service.start(TCPTransport("0.0.0.0", 5004))
     print("Service running on 0.0.0.0:5004 — press Ctrl+C to stop.")
-    await svc.join()
+    await service.join()
 
 
 if __name__ == "__main__":

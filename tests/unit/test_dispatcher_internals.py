@@ -8,7 +8,7 @@ Regressions:
 * the poller rebuilt and diffed the set of all registered fds on every
   wakeup;
 * a new connection waited, holding the poller lock, for a stopping poller
-  that was still running an abandoned callback;
+  that was still busy;
 * a disconnect seen while ``Client.join()`` was parked stopped the client,
   which forbade the reconnect ``join()`` promises.
 """
@@ -126,8 +126,8 @@ class TestSelectorSync:
 
 
 class TestAdmit:
-    def test_does_not_wait_for_a_stopping_poller_in_a_callback(self):
-        """The old poller is busy in an abandoned callback: a new one starts."""
+    def test_does_not_wait_for_a_busy_stopping_poller(self):
+        """E.g. one held up in a send: a new one starts."""
         dispatcher = TaskDispatcher()
         release = threading.Event()
         busy = threading.Thread(target=release.wait, args=(30,), daemon=True)
@@ -182,7 +182,7 @@ class TestAdmit:
 
 class _JoiningClient:
     def __init__(self) -> None:
-        self.app_name = "joiner"
+        self.name = "joiner"
         self.logger = logging.getLogger("test-dispatcher-internals")
         self._connection_error = None
         self._disconnected = False

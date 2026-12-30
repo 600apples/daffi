@@ -10,8 +10,8 @@ from daffi import TCPTransport
 
 
 async def main():
-    router = AsyncRouter(transport=TCPTransport("0.0.0.0", 6003))
-    await router.start()
+    router = AsyncRouter()
+    await router.start(TCPTransport("0.0.0.0", 6003))
     print("Router running on 0.0.0.0:6003 — press Ctrl+C to stop.")
     await router.join()
 

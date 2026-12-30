@@ -1,36 +1,25 @@
 """
-Background threads that dispatch incoming RPC tasks to registered
-``@callback`` executors.
+Background threads that run the incoming calls of the methods a node offers.
 
 Notification strategy
 ---------------------
 For Service connections the native layer writes to a per-connection
 ``os.eventfd`` (Linux) or pipe (macOS / other) whenever a new message is pushed
-onto the task queue.  The poller thread blocks in one long-lived
+onto the queue the poller reads.  The poller thread blocks in one long-lived
 ``selectors.DefaultSelector`` over all registered fds — zero CPU when idle,
 sub-millisecond wake latency.
 
-For Client connections (bidirectional nodes with registered callbacks) the same
-architecture is used if the native side exposes a wakeup fd; otherwise a short
-fixed-interval poll (1 ms) is the fallback.
+A Service connected to a Router is a client connection to the native layer
+and is served the same way.  A Client executes no callbacks: the poller only
+waits for its disconnect, eviction, handshake and member notices.
 
-Execution modes
----------------
-workers=1 (default)
-    Callbacks are executed **inline** inside the poller thread — no queue, no
-    extra thread context-switch.  "1 worker" means the poller thread is the
-    sole executor; no additional thread is spawned.  This is the fastest mode
-    and the right choice for fast / I/O-bound callbacks.  A client connected
-    to a Service never executes callbacks, so it always stays in this mode:
-    the poller only waits for disconnect, eviction, and handshake notices.
-    A callback that makes a blocking call of its own first hands polling to
-    a new thread, so nodes in one process can call each other from
-    callbacks.
-
-workers=N (thread pool)
-    N threads and a private queue are added for **that connection only**.
-    A callback on one client is never handed to another client's threads.
-    Good for I/O-bound callbacks; the GIL limits CPU parallelism.
+Execution
+---------
+The native layer queues the calls of each service apart, in a lane, and the
+workers of that service (see :mod:`daffi._workers`) take them from there
+without the poller.  So no service holds up another, or the notices of a
+connection.  What is left to the poller: the notices, calls nobody offers, and
+calls that came before the lane was open.  It never runs one itself.
 """
 
 import json
@@ -38,12 +27,11 @@ import os
 import selectors
 import sys
 import threading
-from queue import Queue, SimpleQueue
+from queue import SimpleQueue
 from threading import Thread, Event
 from typing import Any, Callable, NamedTuple
 
-from . import dfcore
-from daffi.registry._executor_registry import EXECUTOR_REGISTRY
+from . import _workers, dfcore
 from daffi._serialization import Serializer, SerdeFormat
 from daffi._wakeup import LifecycleSignal, WakeupFd, note_descriptors
 from daffi._bindings import (
@@ -66,6 +54,9 @@ except ImportError:
     # not be picklable and will arrive without a full remote stack trace.
     pass
 
+
+# A plain int is cheaper to get at than an enum member; every call does.
+_RESPONSE = int(MessageFlag.RESPONSE)
 
 # (is a server, conn_num).  The native layer numbers servers and clients
 # separately, so a Service and a Client of one process can hold the same
@@ -93,10 +84,9 @@ class _Plan(NamedTuple):
     """How the poller serves one connection; fixed when it is registered."""
 
     take: Callable  # native: next queued task of this connection, or None
-    pool: "_Pool | None"  # None: callbacks run inline on the poller
     server_mode: bool
     accepted: frozenset
-    exposed: "frozenset | None"
+    exposed: Any
 
 
 class EventType(str):
@@ -108,14 +98,13 @@ class EventType(str):
 
 # One poller for the whole process. A poller thread per client makes a few
 # thousand clients exhaust the OS thread cap before they have done any work.
-# Worker threads are not shared: each connection that asks for N workers gets
-# N threads that execute only that connection's callbacks.
+# Workers are never shared: every service has its own.
 _shared_dispatcher: "TaskDispatcher | None" = None
 _shared_dispatcher_lock = threading.Lock()
 
 
 def shared_dispatcher() -> "TaskDispatcher":
-    """Return the process-wide poller. Worker threads stay per connection."""
+    """Return the process-wide poller."""
     global _shared_dispatcher
     with _shared_dispatcher_lock:
         if _shared_dispatcher is None:
@@ -155,71 +144,15 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_drop_shared_dispatcher_after_fork)
 
 
-class _Pool:
-    """Worker threads that execute callbacks for one connection.
-
-    At most ``capacity`` tasks wait in ``queue``.  When it is full the poller
-    leaves the rest in the native queue, whose bound answers further
-    requests with ``ServiceOverloaded``, and sets ``stalled``.  The next
-    worker to take a task signals ``wakeup`` so the poller drains again: the
-    native layer does not signal a queue that was not seen empty.
-    """
-
-    def __init__(self, capacity: int) -> None:
-        self.queue: Queue = Queue()
-        self.capacity = capacity
-        self.threads: list[Thread] = []
-        self.closed = False
-        self.stalled = False
-        self.wakeup: WakeupFd | None = None
-        self.lock = threading.Lock()
-
-    def full(self) -> bool:
-        """Poller: whether to stop taking tasks; if so the pool is stalled."""
-        with self.lock:
-            if self.queue.qsize() < self.capacity:
-                return False
-            self.stalled = True
-            return True
-
-    def took_task(self) -> None:
-        """Worker: wake a poller that stopped because the queue was full."""
-        with self.lock:
-            if not self.stalled or self.closed or self.wakeup is None:
-                return
-            self.stalled = False
-            # Under the lock: the connection's fds are only closed after
-            # ``closed`` is set, so this never writes to a closed fd.
-            self.wakeup.signal()
-
-
-def _pool_size(connection) -> int:
-    """How many private worker threads *connection* gets.
-
-    A client whose peer is a Service has nothing to execute, so it stays at
-    1: the shared poller only delivers notifications. ``1`` means inline on
-    that poller. ``N >= 2`` is a private pool for this connection alone.
-    """
-    if (
-        getattr(connection, "server_mode", None) is None
-        and getattr(connection, "_conn_type", None) == "service"
-    ):
-        return 1
-    try:
-        n = int(getattr(connection, "workers", 1))
-    except (TypeError, ValueError):
-        return 1
-    return n if n >= 1 else 1
-
-
 def _accepted(connection) -> frozenset:
     """The request formats *connection* accepts (``serdes=``)."""
     return getattr(connection, "serdes", SerdeFormat.ALL)
 
 
 def _handle_lifecycle_signal(conn, conn_num: int, reason: bytes) -> None:
-    """React to a lifecycle byte written by the native layer into a Client's
-    lifecycle fd.  Executed inline on the poller thread.
+    """React to a lifecycle byte written by the native layer into the
+    lifecycle fd of a Client, or of a Service on a router.  Executed inline
+    on the poller thread.
 
     ``LifecycleSignal.INIT`` re-runs the handshake and returns normally.
 
@@ -246,7 +179,7 @@ def _handle_lifecycle_signal(conn, conn_num: int, reason: bytes) -> None:
     if not evicted and isinstance(conn._connection_error, Evicted):
         # The server closes an evicted connection; that close is not news.
         return
-    err = connection_lost_error(evicted, conn.app_name)
+    err = connection_lost_error(evicted, conn.name)
     conn._connection_error = err
     conn._disconnected = True
 
@@ -259,7 +192,6 @@ def _handle_lifecycle_signal(conn, conn_num: int, reason: bytes) -> None:
 def _run_init_handshake(conn, conn_num: int) -> None:
     try:
         RpcProxy._process_client_handshake(conn_num, conn._exposed_names())
-        conn._register_executors()
     except Exception:
         conn.logger.exception("INIT handshake failed")
 
@@ -287,21 +219,13 @@ def _error_result(serde: "SerdeFormat") -> "tuple[tuple, int, SerdeFormat]":
     return result, MessageFlag.ERROR, serde
 
 
-def _exposed(connection) -> "frozenset | None":
-    """The callbacks *connection* offers (``callbacks=``); None for all."""
-    return getattr(connection, "callbacks", None)
+def _exposed(connection) -> Any:
+    """The services *connection* runs, or None."""
+    return getattr(connection, "hosted", None)
 
 
-def _lookup(func_name: str, exposed: "frozenset | None"):
-    """The executor for *func_name*, if this node offers it."""
-    cb = (
-        EXECUTOR_REGISTRY.get(func_name)
-        if exposed is None or func_name in exposed
-        else None
-    )
-    if cb is None:
-        raise LookupError(f"Callback {func_name!r} is not registered.")
-    return cb
+def _not_offered(func_name: str) -> LookupError:
+    return LookupError(f"Method {func_name!r} is not offered.")
 
 
 def _check_serde(serde: int, accepted: frozenset) -> None:
@@ -321,28 +245,35 @@ def _reply_serde(serde: int, accepted: frozenset) -> int:
 
 
 def _invoke_callback(
-    func_name: str,
+    cb: Any,
     serde: "SerdeFormat",
     data: bytes,
     accepted: frozenset = SerdeFormat.ALL,
-    exposed: "frozenset | None" = None,
 ) -> "tuple[Any, int, SerdeFormat]":
-    """Deserialise *data*, call the registered callback, and return the outcome.
+    """Deserialise *data*, call the executor *cb*, and return the outcome.
 
     Returns:
         ``(result, flag, serde)`` where *flag* is ``MessageFlag.RESPONSE`` on
         success or ``MessageFlag.ERROR`` on failure (see :func:`_error_result`).
     """
     try:
-        _check_serde(serde, accepted)
-        cb = _lookup(func_name, exposed)
+        if serde not in accepted:
+            _check_serde(serde, accepted)
         if cb.is_coroutine:
             raise TypeError(
-                f"Callback {func_name!r} is an async def coroutine and cannot be "
-                "used with the synchronous dispatcher. "
-                "Use daffi.aio (AsyncClient / AsyncService) instead."
+                f"Method {cb.name!r} is an async def coroutine and cannot be "
+                "offered by a daffi.Service. Use daffi.aio.AsyncService instead."
             )
-        return Serializer.invoke(serde, cb, data), MessageFlag.RESPONSE, serde
+        return Serializer.invoke(serde, cb, data), _RESPONSE, serde
+    except BaseException:
+        # sys.exit() too: it would end the worker, and the caller would wait.
+        return _error_result(_reply_serde(serde, accepted))
+
+
+def _refusal(error: Exception, serde: int, accepted: frozenset) -> tuple:
+    """The outcome of a call that is not run, because of *error*."""
+    try:
+        raise error
     except Exception:
         return _error_result(_reply_serde(serde, accepted))
 
@@ -357,6 +288,31 @@ def _encode_reply(result: Any, flag: int, serde: "SerdeFormat") -> tuple:
         error, flag, serde = _error_result(SerdeFormat.JSON)
         data, is_bytes = Serializer.serialize(serde, error)
         return data, is_bytes, flag, serde
+
+
+def _run_call(
+    live: Callable[[], bool], conn, conn_num: int, plan: _Plan, task: tuple, cb: Any
+) -> None:
+    """Worker thread: run *task* with the executor *cb* and send the reply."""
+    # The connection may be gone since the call was queued.
+    if not live():
+        return
+    uuid, data, _, serde, transmitter, _, func_name, return_result = task
+    if cb is None:
+        outcome = _refusal(_not_offered(func_name), serde, plan.accepted)
+    else:
+        outcome = _invoke_callback(cb, serde, data, plan.accepted)
+    # A connection stopped during the call gets no reply.
+    if return_result and live():
+        _send_reply(
+            plan.server_mode,
+            conn_num,
+            uuid,
+            transmitter,
+            func_name,
+            outcome,
+            conn.logger,
+        )
 
 
 def _send_reply(
@@ -379,18 +335,107 @@ def _send_reply(
         )
 
 
+class _Call:
+    """One incoming call."""
+
+    __slots__ = ("_live", "_conn", "_conn_num", "_plan", "_task", "_cb", "size")
+
+    def __init__(self, live, conn, conn_num: int, plan: _Plan, task, cb) -> None:
+        self._live = live
+        self._conn = conn
+        self._conn_num = conn_num
+        self._plan = plan
+        self._task = task
+        self._cb = cb
+        self.size = len(task[1])
+
+    def run(self) -> None:
+        _run_call(
+            self._live, self._conn, self._conn_num, self._plan, self._task, self._cb
+        )
+
+    def refuse(self, error: Exception) -> None:
+        uuid, _, _, serde, transmitter, _, func_name, return_result = self._task
+        if return_result and self._live():
+            outcome = _refusal(error, serde, self._plan.accepted)
+            _send_reply(
+                self._plan.server_mode,
+                self._conn_num,
+                uuid,
+                transmitter,
+                func_name,
+                outcome,
+                self._conn.logger,
+            )
+
+
+class _Lane:
+    """The calls of one service on one connection, for its workers."""
+
+    __slots__ = ("_live", "_conn", "_conn_num", "_plan", "_id")
+
+    def __init__(self, live, conn, conn_num: int, plan: _Plan, service: str) -> None:
+        self._live = live
+        self._conn = conn
+        self._conn_num = conn_num
+        self._plan = plan
+        self._id = dfcore.openTaskLane(
+            plan.server_mode,
+            conn_num,
+            service,
+            _workers.MAX_PENDING,
+            _workers.MAX_PENDING_BYTES,
+        )
+
+    def serve(self) -> bool:
+        """Worker thread: run calls until :meth:`wake` or :meth:`close`.
+        Returns whether there can be more."""
+        take = dfcore.takeTask
+        live, conn, conn_num, plan = self._live, self._conn, self._conn_num, self._plan
+        server_mode, method, lane = plan.server_mode, plan.exposed.get, self._id
+        while True:
+            try:
+                task = take(server_mode, conn_num, lane, True)
+            except Exception:
+                # The native layer has already dropped that message.
+                conn.logger.exception("Could not read a queued task")
+                continue
+            if not task:
+                return task is None
+            try:
+                _run_call(live, conn, conn_num, plan, task, method(task[6]))
+            except Exception:
+                conn.logger.exception("Task dispatch failed")
+            # An idle worker must not keep the last payload alive.
+            del task
+
+    def wake(self) -> None:
+        """Make one worker return from :meth:`serve`."""
+        dfcore.wakeTaskLane(self._plan.server_mode, self._conn_num, self._id)
+
+    def close(self) -> None:
+        dfcore.closeTaskLane(self._plan.server_mode, self._conn_num, self._id)
+
+    def refuse_rest(self, error: Exception) -> None:
+        """After :meth:`close`: answer the calls still in the lane."""
+        while True:
+            try:
+                task = dfcore.takeTask(
+                    self._plan.server_mode, self._conn_num, self._id, False
+                )
+            except Exception:
+                self._conn.logger.exception("Could not read a queued task")
+                continue
+            if not task:
+                return
+            _Call(
+                self._live, self._conn, self._conn_num, self._plan, task, None
+            ).refuse(error)
+
+
 class TaskDispatcher:
-    """Manages the lifecycle of worker threads that handle incoming RPC
-    messages for one or more server/client connections.
-
-    The poller is shared. Callback threads are not: ``connection.workers``
-    decides them when the connection is registered.
-
-    * ``1`` (default) — callbacks run **inline** in the poller thread.
-    * ``N >= 2`` — N threads and a private queue for that connection only.
-    """
-
-    DEFAULT_WORKERS = 1  # inline execution — fastest for typical callbacks
+    """Polls the server and client connections of the process, and opens the
+    lanes their calls reach the workers by."""
 
     def __init__(self) -> None:
         self.connections: set = set()
@@ -400,16 +445,13 @@ class TaskDispatcher:
         )
 
         self.stop_event = Event()
-        # _ConnKey → private callback pool (only when that connection asked
-        # for 2 or more workers).
-        self._pools: dict[_ConnKey, _Pool] = {}
         # _ConnKey → _Plan, set while the connection is registered.
         self._plans: dict[_ConnKey, _Plan] = {}
         # Poller thread — always a Thread; None until first start_for_connection.
         self._poller: "Thread | None" = None
         self._poller_lock = threading.Lock()
-        # Whether ``_poller`` is past its selector (running callbacks and
-        # lifecycle handlers).  Only then may another thread take over
+        # Whether ``_poller`` is past its selector (handing out calls and
+        # handling lifecycle notices).  Only then may another thread take over
         # polling without waiting for it.  Written under ``_poller_lock``.
         self._dispatching = False
         # Set whenever ``_rfd_to_key`` changes, so the poller only
@@ -439,50 +481,6 @@ class TaskDispatcher:
         # disappears out from under a wait (see handle_task_queue).
         self._selector: selectors.BaseSelector | None = None
         self._selector_fds: set[int] = set()
-        # Connections whose wakeup the poller has drained and whose queue it
-        # has not yet emptied.  Only the current poller thread touches it.
-        self._owed: set = set()
-
-    def _start_connection_workers(self, connection) -> None:
-        """Start *connection*'s private callback threads, if it asked for any.
-
-        Idempotent. ``workers == 1`` leaves the connection inline on the poller.
-        A later call does not add a second pool.
-        """
-        key = _conn_key(connection)
-        if key in self._pools:
-            return
-        n = _pool_size(connection)
-        if n == 1:
-            return
-        pool = _Pool(capacity=n)
-        for i in range(n):
-            # Daemon: neither stop() nor interpreter exit waits for a
-            # callback that is still running.
-            thread = Thread(
-                target=self._worker_loop,
-                args=(pool,),
-                name=f"daffi-worker-{connection._conn_num}-{i}",
-                daemon=True,
-            )
-            thread.start()
-            pool.threads.append(thread)
-        self._pools[key] = pool
-
-    def _stop_connection_workers(self, key) -> None:
-        """Close the private pool of connection *key*, if it has one.
-
-        Nothing waits for the workers: queued tasks are dropped, and a
-        callback that is still running is abandoned with its reply.
-        """
-        pool = self._pools.get(key)
-        if pool is None:
-            return
-        with pool.lock:
-            pool.closed = True
-            self._pools.pop(key, None)
-            for _ in pool.threads:
-                pool.queue.put_nowait(None)
 
     def stop_for_connection(self, connection) -> None:
         """Deregister *connection*; the last one also stops the poller.
@@ -493,11 +491,12 @@ class TaskDispatcher:
         itself (see :meth:`_retire`).
         """
         key = _conn_key(connection)
-        # This connection's callback threads stop with it. Other connections
-        # keep theirs. The poller stays up while anyone is left.
+        # The poller stays up while anyone is left.
         if key is not None:
-            self._stop_connection_workers(key)
             self._plans.pop(key, None)
+        hosted = _exposed(connection)
+        if hosted is not None:
+            hosted.unbind()
         # Deciding to stop and adding a connection share one lock, so a
         # connection added meanwhile either keeps this poller or starts a
         # new one; it is never left with a poller that is exiting.
@@ -581,14 +580,8 @@ class TaskDispatcher:
             self._retire(fd, entry.lifecycle.close)
 
     def start_for_connection(self, connection) -> None:
-        """Register *connection* and start its private callback threads.
-
-        Threads are started before the connection is visible to the poller, so
-        the first task cannot land on the shared waiter by mistake.
-        """
+        """Register *connection* and make sure a poller runs."""
         assert connection._conn_num is not None
-        self._start_connection_workers(connection)
-
         key = _conn_key(connection)
         server_mode, conn_num = key
         self._plans[key] = self._plan(connection)
@@ -603,11 +596,8 @@ class TaskDispatcher:
             wakeup.close()
             raise
 
-        self._conns[key] = _ConnEntry(conn=connection, wakeup=wakeup, lifecycle=lc)
-        pool = self._pools.get(key)
-        if pool is not None:
-            with pool.lock:
-                pool.wakeup = wakeup
+        entry = _ConnEntry(conn=connection, wakeup=wakeup, lifecycle=lc)
+        self._conns[key] = entry
         self._rfd_to_key[wakeup.read_fd] = key
         self._rfd_to_key[lc.read_fd] = key
         self._fds_dirty = True
@@ -617,6 +607,11 @@ class TaskDispatcher:
         # drained and lost, and the queue signals only once.
         self._admit(connection)
 
+        # Before the poller hears of any call: those that came already move
+        # into the lanes.
+        if self._plans[key].exposed is not None:
+            self._plans[key].exposed.bind(self._lanes(connection, key, entry))
+
         set_request_fd(conn_num, wakeup.write_fd, server_mode=server_mode)
         if not server_mode:
             set_lifecycle_fd(conn_num, lc.write_fd)
@@ -624,10 +619,23 @@ class TaskDispatcher:
         # new fds are registered before the next wait.
         self._control.signal()
 
+    def _lanes(self, connection, key, entry) -> "Callable[[str], _Lane | None]":
+        plan = self._plans[key]
+
+        def live() -> bool:
+            return self._conns.get(key) is entry
+
+        def open_lane(service: str) -> "_Lane | None":
+            try:
+                return _Lane(live, connection, key[1], plan, service)
+            except ValueError:  # The native connection is gone.
+                return None
+
+        return open_lane
+
     def _plan(self, connection) -> _Plan:
         return _Plan(
             take=self.pollers[bool(connection.server_mode)],
-            pool=self._pools.get(_conn_key(connection)),
             server_mode=bool(connection.server_mode),
             accepted=_accepted(connection),
             exposed=_exposed(connection),
@@ -637,9 +645,8 @@ class TaskDispatcher:
         """Add *connection* and make sure a poller is running for it.
 
         A poller that the last connection is stopping is not waited for
-        while it runs a callback: a new one takes over, as in
-        :meth:`_hand_off`.  One still at its selector exits as soon as it is
-        woken; that wait happens without the lock.
+        while it is busy: a new one takes over.  One still at its selector
+        exits as soon as it is woken; that wait happens without the lock.
         """
         while True:
             with self._poller_lock:
@@ -676,8 +683,6 @@ class TaskDispatcher:
         self._poller = poller = Thread(
             target=self.handle_task_queue, name="daffi-poller", daemon=True
         )
-        # RpcResult calls this before it blocks: see _hand_off.
-        poller._daffi_hand_off = self._hand_off
         self._dispatching = False
         try:
             poller.start()
@@ -689,38 +694,12 @@ class TaskDispatcher:
                 self._dispatching = True
             raise
 
-    def _hand_off(self) -> None:
-        """Let a new thread poll while this one waits in a call of its own.
-
-        A callback that runs inline and makes a blocking call would otherwise
-        hold up every connection in the process, including the one that has
-        to answer that call.  The connections this thread still owed tasks
-        to are signalled again, so the new poller serves them at once; this
-        thread finishes its callback and then exits.
-        """
-        me = threading.current_thread()
-        with self._poller_lock:
-            if self._poller is not me or self.stop_event.is_set():
-                return
-            # Still the poller here, so none of these descriptors can have
-            # been closed yet: closing them is the poller's job.
-            for conn in self._owed:
-                entry = self._conns.get(_conn_key(conn))
-                if entry is not None:
-                    entry.wakeup.signal()
-            # If no thread can be started, this one stays the poller.
-            self._start_poller()
-            self._owed = set()
-
     # ------------------------------------------------------------------
 
     def handle_task_queue(self) -> None:
-        """Wait for native notifications, then execute or enqueue each task.
-
-        * ``workers == 1``: callbacks run inline — no queue, no hand-off.
-        * ``workers  > 1``: tasks go into that connection's private queue.
-          EVENTS messages are always routed here; their handlers run on the
-          event thread (see :meth:`_dispatch_event`).
+        """Wait for native notifications, then hand out what has arrived:
+        EVENTS messages to the event thread (see :meth:`_dispatch_event`),
+        calls that are in no lane to the workers of their service.
 
         Disconnect fds are also monitored here.  When one fires the registered
         callback is invoked directly in this thread.
@@ -806,11 +785,10 @@ class TaskDispatcher:
 
             # --- Dispatch all readable fds in one pass ---
             notified: list = []
-            self._owed = set()
             for rfd in readable:
                 if self._poller is not me:
-                    # Handed off: what is left unread stays readable for
-                    # the new poller.
+                    # Replaced: what is left unread stays readable for the
+                    # new poller.
                     return
                 key = self._rfd_to_key.get(rfd)
                 if key is None:
@@ -829,7 +807,6 @@ class TaskDispatcher:
                 elif rfd == entry.wakeup.read_fd:
                     entry.wakeup.drain()
                     if entry.conn not in notified:
-                        self._owed.add(entry.conn)
                         notified.append(entry.conn)
 
             for conn in notified:
@@ -837,27 +814,22 @@ class TaskDispatcher:
                     return
                 if conn in self.connections:
                     self._drain_tasks(conn, me)
-                if self._poller is me:
-                    self._owed.discard(conn)
 
     def _drain_tasks(self, conn, me: Thread) -> None:
         """Take every queued task of *conn*.
 
         The native layer signals the fd once and not again until the queue
         has been seen empty, so this must keep going until it is: one failing
-        task is logged and the rest still run.  A thread that handed off
-        stops here; its successor was signalled to carry on.
+        task is logged and the rest still run.
         """
         conn_num = conn._conn_num
         plan = self._plans.get(_conn_key(conn)) or self._plan(conn)
-        take, pool = plan.take, plan.pool
+        take = plan.take
         while (
             conn in self.connections
             and not self.stop_event.is_set()
             and self._poller is me
         ):
-            if pool is not None and pool.full():
-                return
             try:
                 task = take(conn_num)
             except Exception:
@@ -872,57 +844,21 @@ class TaskDispatcher:
                 conn.logger.exception("Task dispatch failed")
 
     def _dispatch_task(self, conn, conn_num: int, task: tuple, plan: _Plan) -> None:
-        (
-            uuid,
-            data,
-            flag,
-            serde,
-            transmitter,
-            receiver,
-            func_name,
-            return_result,
-        ) = task
-
+        _, data, flag, *_, func_name, _ = task
         if flag == MessageFlag.EVENTS:
             self._dispatch_event(conn, json.loads(data))
             return
-        pool = plan.pool
-        if pool is None:
-            # No private pool means this connection runs inline.
-            if conn in self.connections:
-                outcome = _invoke_callback(
-                    func_name, serde, data, plan.accepted, plan.exposed
-                )
-                # A connection stopped during the callback gets no reply.
-                if return_result and conn in self.connections:
-                    _send_reply(
-                        plan.server_mode,
-                        conn_num,
-                        uuid,
-                        transmitter,
-                        func_name,
-                        outcome,
-                        conn.logger,
-                    )
+        cb = plan.exposed.get(func_name) if plan.exposed is not None else None
+        key = _conn_key(conn)
+        entry = self._conns.get(key)
+        if entry is None:
             return
-        task_item = (
-            uuid,
-            data,
-            serde,
-            transmitter,
-            func_name,
-            return_result,
-            conn_num,
-            plan.server_mode,
-            conn.logger,
-            plan.accepted,
-            plan.exposed,
+        call = _Call(
+            lambda: self._conns.get(key) is entry, conn, conn_num, plan, task, cb
         )
-        # A closed pool belongs to a connection that is stopping; leave
-        # that callback alone.
-        with pool.lock:
-            if not pool.closed:
-                pool.queue.put(task_item)
+        error = _not_offered(func_name) if cb is None else cb.workers.submit(call)
+        if error is not None:
+            call.refuse(error)
 
     def _sync_selector(self) -> bool:
         """Make the long-lived selector match ``_rfd_to_key``.
@@ -1008,37 +944,5 @@ class TaskDispatcher:
             for handler in handlers:
                 try:
                     handler(member)
-                except Exception:
+                except BaseException:  # sys.exit() too, see _invoke_callback.
                     conn.logger.exception(f"{event_type} handler {handler!r} failed")
-
-    def _worker_loop(self, pool: _Pool) -> None:
-        """Thread-pool worker body for one connection.
-
-        Blocks on the pool's queue until a task arrives or a ``None``
-        sentinel is received.  The sentinel is placed by
-        :meth:`_stop_connection_workers` (one per worker).  Once the pool is
-        closed, the tasks still queued and the reply of the running one are
-        dropped.
-        """
-        for task in iter(pool.queue.get, None):
-            if pool.closed:
-                continue
-            pool.took_task()
-            (
-                uuid,
-                data,
-                serde,
-                transmitter,
-                func_name,
-                return_result,
-                conn_num,
-                server_mode,
-                logger,
-                accepted,
-                exposed,
-            ) = task
-            outcome = _invoke_callback(func_name, serde, data, accepted, exposed)
-            if return_result and not pool.closed:
-                _send_reply(
-                    server_mode, conn_num, uuid, transmitter, func_name, outcome, logger
-                )

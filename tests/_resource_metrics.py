@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 HOST = "127.0.0.1"
+SERVICE = "res"  # the service that proc_service and proc_routed_service run
 PAYLOAD = {"order": 42, "items": [{"sku": f"item-{i}", "qty": i} for i in range(10)]}
 KiB = 1024
 MiB = 1024 * KiB
@@ -137,46 +138,43 @@ def _silence(runtime: str) -> None:
     dfcore.setRuntime(runtime)
 
 
-def proc_service(runtime: str, port: int) -> None:
-    _silence(runtime)
-    from daffi import Service, callback, TCPTransport
+def _echo_service():
+    from daffi import Service
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="res-service", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    svc.start()
-    svc.join()
+    return service
+
+
+def proc_service(runtime: str, port: int) -> None:
+    _silence(runtime)
+    from daffi import TCPTransport
+
+    service = _echo_service()
+    service.start(TCPTransport(HOST, port), runtime=runtime)
+    service.join()
 
 
 def proc_router(runtime: str, port: int) -> None:
     _silence(runtime)
     from daffi import Router, TCPTransport
 
-    router = Router(
-        app_name="res-router", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    router.start()
+    router = Router()
+    router.start(TCPTransport(HOST, port), runtime=runtime)
     router.join()
 
 
-def proc_worker(runtime: str, port: int) -> None:
+def proc_routed_service(runtime: str, port: int) -> None:
     _silence(runtime)
-    from daffi import Client, callback, TCPTransport
+    from daffi import TCPTransport
 
-    @callback
-    def echo(payload):
-        return payload
-
-    client = Client(
-        app_name="res-worker", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    client.connect()
-    while True:
-        time.sleep(1)
+    service = _echo_service()
+    service.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
+    service.join()
 
 
 def stop(*procs: mp.Process) -> None:
@@ -189,18 +187,14 @@ def stop(*procs: mp.Process) -> None:
 # ── load generators ───────────────────────────────────────────────────────────
 
 
-def _connect_clients(port: int, n: int, peer: str) -> tuple[list, list]:
+def _connect_clients(port: int, n: int) -> tuple[list, list]:
     from daffi import Client, TCPTransport
 
     clients, conns = [], []
-    for i in range(n):
-        client = Client(
-            app_name=f"res-c{i}",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
-        conn.wait_for_members(peer, timeout=15)
+    for _ in range(n):
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+        conn.wait_for_services(SERVICE, timeout=15)
         clients.append(client)
         conns.append(conn)
     return clients, conns
@@ -208,7 +202,7 @@ def _connect_clients(port: int, n: int, peer: str) -> tuple[list, list]:
 
 def _rpc_burst(conns: list, calls_per_client: int) -> None:
     def run(conn):
-        rpc = conn.rpc(timeout=30)
+        rpc = conn.rpc(SERVICE, timeout=30)
         for _ in range(calls_per_client):
             rpc.echo(PAYLOAD)
 
@@ -225,7 +219,7 @@ def _rpc_for(conns: list, seconds: float) -> None:
     barrier = threading.Barrier(len(conns) + 1)
 
     def run(conn):
-        rpc = conn.rpc(timeout=30)
+        rpc = conn.rpc(SERVICE, timeout=30)
         barrier.wait(timeout=30)
         while time.perf_counter() < stop_at:
             rpc.echo(PAYLOAD)
@@ -279,7 +273,7 @@ def scenario_many_clients(
         time.sleep(0.3)
         idle = sample_window(svc.pid, sample_s)
 
-        clients, conns = _connect_clients(port, n_clients, "res-service")
+        clients, conns = _connect_clients(port, n_clients)
         time.sleep(0.3)
 
         # Keep the Service busy for the whole sample window so CPU% is meaningful.
@@ -306,7 +300,7 @@ def scenario_router(
     calls_per_client: int = 200,
     sample_s: float = 1.0,
 ) -> ScenarioResult:
-    """N clients → Router → worker; measure the Router process."""
+    """N clients → Router → service; measure the Router process."""
     port = free_port()
     router = mp.Process(
         target=proc_router,
@@ -316,8 +310,8 @@ def scenario_router(
         ),
         daemon=True,
     )
-    worker = mp.Process(
-        target=proc_worker,
+    service = mp.Process(
+        target=proc_routed_service,
         args=(
             active_runtime(),
             port,
@@ -327,11 +321,11 @@ def scenario_router(
     router.start()
     try:
         wait_for_port(port)
-        worker.start()
+        service.start()
         time.sleep(0.5)
         idle = sample_window(router.pid, sample_s)
 
-        clients, conns = _connect_clients(port, n_clients, "res-worker")
+        clients, conns = _connect_clients(port, n_clients)
         time.sleep(0.3)
 
         load_s = max(sample_s + 0.5, 1.5)
@@ -348,7 +342,7 @@ def scenario_router(
         after = sample_window(router.pid, sample_s)
         return ScenarioResult("router", "router", idle, under, after)
     finally:
-        stop(worker, router)
+        stop(service, router)
 
 
 def scenario_connection_churn(
@@ -375,7 +369,7 @@ def scenario_connection_churn(
         wait_for_port(port)
         time.sleep(0.3)
         for r in range(rounds):
-            clients, conns = _connect_clients(port, clients_per_round, "res-service")
+            clients, conns = _connect_clients(port, clients_per_round)
             _rpc_burst(conns, calls_per_client=20)
             _stop_clients(clients)
             time.sleep(0.4)

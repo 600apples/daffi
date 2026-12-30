@@ -1,6 +1,76 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Mutex = @import("../misc.zig").Mutex;
+const misc = @import("../misc.zig");
+const Mutex = misc.Mutex;
+
+/// Buffers for frames larger than any class of `RecvFreelist`, kept for reuse
+/// by all connections of the process.  malloc gives memory of this size back
+/// to the system on every free, and each page of the next buffer then faults
+/// in again: for a 1 MiB frame that takes longer than the transfer.
+const LargeCache = struct {
+    mutex: Mutex = .{},
+    len: [class_sizes.len]usize = @splat(0),
+    buffers: [class_sizes.len][max_per_class][*]u8 = undefined,
+    /// Total size of what is in `buffers`.
+    held: usize = 0,
+
+    /// Powers of two: a buffer is at most twice as large as its frame.
+    const class_sizes = [_]usize{ 128 << 10, 256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20, 16 << 20 };
+    const max_per_class = 16;
+    /// What an idle process may hold on to: as much as the largest message.
+    const max_held = 32 << 20;
+
+    fn sizeFor(len: usize) ?usize {
+        for (class_sizes) |size| if (len <= size) return size;
+        return null;
+    }
+
+    fn take(self: *LargeCache, size: usize) ?[]u8 {
+        const ci = std.mem.indexOfScalar(usize, &class_sizes, size) orelse return null;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.len[ci] == 0) return null;
+        self.len[ci] -= 1;
+        self.held -= size;
+        return self.buffers[ci][self.len[ci]][0..size];
+    }
+
+    /// Keep `buf`.  False if it is the caller's to free.
+    fn put(self: *LargeCache, buf: []u8) bool {
+        const ci = std.mem.indexOfScalar(usize, &class_sizes, buf.len) orelse return false;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.len[ci] == max_per_class or self.held + buf.len > max_held) return false;
+        self.buffers[ci][self.len[ci]] = buf.ptr;
+        self.len[ci] += 1;
+        self.held += buf.len;
+        return true;
+    }
+};
+
+var large_cache: LargeCache = .{};
+
+/// Another thread may have held the lock at the fork: the child starts empty.
+pub fn resetLargeCacheAfterFork() void {
+    large_cache = .{};
+}
+
+fn largeCacheFor(allocator: Allocator) ?*LargeCache {
+    // Its buffers move between freelists, so they need one allocator.
+    if (misc.is_wasm or allocator.vtable != std.heap.c_allocator.vtable) return null;
+    return &large_cache;
+}
+
+/// Serializers allocate a few buffers per message, up to about twice its size.
+/// glibc gives such memory back to the system on every free until the program
+/// has freed one larger block, and `LargeCache` keeps the blocks that would
+/// have been it.  So free one here; it is never touched and costs no memory.
+fn keepFreedMemory(size: usize) void {
+    if (misc.is_wasm) return;
+    const block = std.c.malloc(std.math.clamp(4 * size, 4 << 20, 16 << 20));
+    std.mem.doNotOptimizeAway(block); // or the compiler drops the pair
+    std.c.free(block);
+}
 
 /// Thread-safe size-class freelist for receive-side frame buffers and message
 /// shells.  Heap-allocated and refcounted: a `Message` may outlive its
@@ -12,9 +82,11 @@ const Mutex = @import("../misc.zig").Mutex;
 /// single-threaded debug check and races under concurrent freelist use even
 /// when an external mutex serialises the logical operations.
 ///
-/// Buffers larger than the biggest class bypass the pool (alloc/free directly).
+/// Buffers larger than the biggest class come from `LargeCache`, if there is
+/// one, or from the allocator directly.
 pub const RecvFreelist = struct {
     allocator: Allocator,
+    large: ?*LargeCache = null,
     /// MessagePool holds one ref; each live Message that points here holds one.
     refcount: std.atomic.Value(usize) = .init(1),
     mutex: Mutex = .{},
@@ -31,7 +103,7 @@ pub const RecvFreelist = struct {
 
     pub fn create(allocator: Allocator) !*RecvFreelist {
         const self = try allocator.create(RecvFreelist);
-        self.* = .{ .allocator = allocator };
+        self.* = .{ .allocator = allocator, .large = largeCacheFor(allocator) };
         return self;
     }
 
@@ -93,7 +165,15 @@ pub const RecvFreelist = struct {
             self.mutex.unlock();
             return try self.allocator.alloc(u8, class_sizes[ci]);
         }
-        return try self.allocator.alloc(u8, min_len);
+        const size = self.largeSize(min_len) orelse return try self.allocator.alloc(u8, min_len);
+        if (self.large.?.take(size)) |buf| return buf;
+        keepFreedMemory(size);
+        return try self.allocator.alloc(u8, size);
+    }
+
+    /// The size of the cached buffers that fit `len`; null if none do.
+    fn largeSize(self: *RecvFreelist, len: usize) ?usize {
+        return if (self.large != null) LargeCache.sizeFor(len) else null;
     }
 
     /// Grow `old` (full capacity slice) to at least `new_len`.  Preserves the
@@ -101,7 +181,8 @@ pub const RecvFreelist = struct {
     pub fn reallocBuf(self: *RecvFreelist, old: []u8, filled: usize, new_len: usize) ![]u8 {
         if (old.len >= new_len) return old;
         // Unpooled: the allocator may grow it in place (mremap) instead of copying.
-        if (old.len > class_sizes[class_sizes.len - 1]) return try self.allocator.realloc(old, new_len);
+        if (old.len > class_sizes[class_sizes.len - 1] and self.largeSize(new_len) == null)
+            return try self.allocator.realloc(old, new_len);
         const fresh = try self.allocBuf(new_len);
         @memcpy(fresh[0..filled], old[0..filled]);
         self.freeBuf(old);
@@ -116,6 +197,7 @@ pub const RecvFreelist = struct {
             for (class_sizes, 0..) |sz, i| {
                 if (buf.len == sz) break :blk i;
             }
+            if (self.large) |large| if (large.put(buf)) return;
             self.allocator.free(buf);
             return;
         };
@@ -190,6 +272,37 @@ test "allocBuf bypasses the pool for oversized buffers" {
     try std.testing.expectEqual(@as(usize, 0), pool.buf_len[0]);
     try std.testing.expectEqual(@as(usize, 0), pool.buf_len[1]);
     try std.testing.expectEqual(@as(usize, 0), pool.buf_len[2]);
+}
+
+test "large buffers are reused across freelists, up to a limit" {
+    const allocator = std.testing.allocator;
+    var cache: LargeCache = .{};
+    const one = try RecvFreelist.create(allocator);
+    defer one.release(u8);
+    const two = try RecvFreelist.create(allocator);
+    defer two.release(u8);
+    one.large = &cache;
+    two.large = &cache;
+
+    const small = try one.allocBuf(100);
+    @memcpy(small[0..5], "hello");
+    const grown = try one.reallocBuf(small, 5, (1 << 20) + 50);
+    try std.testing.expectEqual(@as(usize, 2 << 20), grown.len);
+    try std.testing.expectEqualStrings("hello", grown[0..5]);
+    one.freeBuf(grown);
+    const again = try two.allocBuf((1 << 20) + 1);
+    try std.testing.expect(again.ptr == grown.ptr);
+    // Beyond every class: straight from the allocator.
+    const huge = try two.reallocBuf(again, 5, (16 << 20) + 1);
+    try std.testing.expectEqual(@as(usize, (16 << 20) + 1), huge.len);
+    two.freeBuf(huge);
+
+    var held: [6][]u8 = undefined;
+    for (&held) |*buf| buf.* = try one.allocBuf(8 << 20);
+    for (held) |buf| one.freeBuf(buf);
+    try std.testing.expect(cache.held <= LargeCache.max_held);
+    try std.testing.expectEqual(@as(usize, 4), cache.len[6]);
+    while (cache.take(8 << 20)) |buf| allocator.free(buf);
 }
 
 test "release keeps the freelist alive until the last Message ref drops" {

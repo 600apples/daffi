@@ -2,6 +2,93 @@
 
 All notable changes to this project are documented in this file.
 
+## 5.0.0
+
+### Breaking
+
+- **Only a `Service` offers methods; a `Client` only makes calls.** Until now a
+  `Client` connected to a `Router` offered every `@callback` of its process and
+  so acted as a "worker". A process that has to do both runs a `Service` and a
+  `Client`.
+- **`@callback` and `@alias` are gone.** A service is a class that inherits from
+  `Service`, or is made of functions with `Service("users", callbacks=[...])`
+  and `@service.callback`. `local` is now imported from `daffi`.
+- **Every service has a name, and calls name it.** `conn.rpc().get_user(1)`
+  becomes `conn.rpc("users").get_user(1)`. `receiver=` is gone from all calls.
+- `cast()` and `cast_nowait()` are now `broadcast()` and `broadcast_nowait()`.
+  They call every running copy of one service.
+- `conn.wait_for_members()` is now `conn.wait_for_services()` and takes service
+  names.
+- **The address and its options moved from the constructor to the method that
+  starts the node:** `service.start(transport, workers=4)`,
+  `service.connect_to_router(transport)`, `router.start(transport)`,
+  `client.connect(transport)`. The same goes for `auth_token=`, `runtime=` and
+  `serdes=`.
+- `app_name=` is gone. A client has a `client_name=`; the names of routers and
+  of processes that run services are generated.
+- `Router` no longer accepts `workers=`, `callbacks=` and `serdes=`, which it
+  ignored.
+- `Service.join()` on a router keeps blocking after a successful reconnect.
+  `Client.join()` still returns.
+- The JavaScript client changed in the same way: `new DaffiClient(name)`,
+  `client.connect(wsUrl)`, `conn.rpc("calc")`, `broadcast()` and
+  `waitForServices()`.
+
+A service and its clients, before and after:
+
+```python
+# 4.x
+@callback
+def add(a, b):
+    return a + b
+
+Service(app_name="calc", transport=transport).start()
+
+conn = Client(app_name="caller", transport=transport).connect()
+conn.rpc(timeout=5).add(1, 2)
+
+# 5.0
+class CalcService(Service):
+    service_name = "calc"
+
+    def add(self, a, b):
+        return a + b
+
+CalcService().start(transport)
+
+conn = Client(client_name="caller").connect(transport)
+conn.rpc("calc", timeout=5).add(1, 2)
+```
+
+### Added
+
+- `Service.connect_to_router(transport)`, also on `AsyncService`. It refuses a
+  peer that is not a router.
+- `ServiceGroup` and `daffi.aio.AsyncServiceGroup` run several services
+  together. Services of one process on the same address share it, but each has
+  workers of its own.
+- `Client(serde=...)` sets the format of all calls of a client.
+- `conn.bind("users")` gives the same calls without repeating the name.
+- A service class can define `on_client_connect()` and `on_client_disconnect()`.
+
+### Changed
+
+- **Calls reach the workers of a service directly.** The native core queues the
+  calls of each service apart, and its workers wait on that queue without the
+  GIL. Before, the poller thread took every call and handed it to a worker,
+  which cost more than most calls do. A busy or overloaded service still holds
+  up no other. `daffi.aio` runs calls as before.
+- Less Python code runs per `rpc()` call, so many threads calling at once spend
+  less time waiting for the GIL.
+- A call refused with `ServiceOverloaded` always names the service.
+
+### Fixed
+
+- **Messages over 64 KiB were slow since 4.0.1**, at 1 MiB about half as fast as
+  before: the memory for each one went back to the system after use. Up to
+  32 MiB of it is now kept for reuse per process, once messages of that size
+  have been received.
+
 ## 4.0.2
 
 ### Fixed

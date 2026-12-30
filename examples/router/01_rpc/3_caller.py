@@ -1,31 +1,26 @@
 """
 router/01_rpc — Caller.
 
-Connects to the Router and calls the worker's 'multiply' function.
-conn.rpc() picks a worker using round-robin; conn.rpc(receiver="name")
-pins the call to a specific worker.
+Connects to the Router and calls the 'multiply' method of the 'calc' service.
+If several copies of the service run, they take turns (round-robin).
 
-Run 1_router.py and 2_worker.py first.
+Run 1_router.py and 2_service.py first.
 """
 
 from daffi import Client, TCPTransport
-import time
 
 if __name__ == "__main__":
-    caller = Client(
-        app_name="calc-caller", transport=TCPTransport("192.168.1.101", 6001)
-    )
-    conn = caller.connect()
+    caller = Client(client_name="calc-caller")
+    conn = caller.connect(TCPTransport("127.0.0.1", 6001))
 
-    rpc = conn.rpc(timeout=100)
-
-    result = rpc.multiply(6, 7)
+    result = conn.rpc("calc", timeout=5).multiply(6, 7)
     print(f"multiply(6, 7) = {result}")
 
-    # Pin the call to a specific worker by name.
-    rpc_pinned = conn.rpc(timeout=500, receiver="calc-worker")
-    while True:
-        time.sleep(100)
+    # bind() saves repeating the service name.
+    calc = conn.bind("calc")
+    for n in range(1, 4):
+        result = calc.rpc(timeout=5).multiply(n, n)
+        print(f"multiply({n}, {n}) = {result}")
 
-        result = rpc_pinned.multiply(3, 3)
-        print(f"multiply(3, 3) [pinned to calc-worker] = {result}")
+    caller.stop()
+    print("Done.")

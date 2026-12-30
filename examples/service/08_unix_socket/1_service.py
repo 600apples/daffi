@@ -9,19 +9,20 @@ Linux / macOS only.
 Run first, then run 2_client.py.
 """
 
-from daffi import Service, callback, UnixTransport
+from daffi import Service, UnixTransport
 
 SOCK = "/tmp/daffi_example.sock"
 
+service = Service("health")
 
-@callback
+
+@service.callback
 def ping(msg: str) -> str:
     print(f"[service] ping({msg!r})")
     return f"pong: {msg}"
 
 
 if __name__ == "__main__":
-    svc = Service(app_name="unix-service", transport=UnixTransport(SOCK))
-    svc.start()
+    service.start(UnixTransport(SOCK))
     print(f"Service listening on unix://{SOCK} — press Ctrl+C to stop.")
-    svc.join()
+    service.join()

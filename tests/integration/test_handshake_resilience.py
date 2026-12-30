@@ -8,7 +8,7 @@ Covers two regressions from the perf-fixes / review follow-ups:
    to join and call RPCs.
 
 2. Join broadcast targets are collected in a dynamic list (no fixed 512
-   cap).  When the N-th peer joins with N-1 > 512 existing members, every
+   cap).  When the N-th peer joins with N-1 > 512 existing peers, every
    existing peer must receive ``on_member_added`` for the newcomer.
 """
 
@@ -26,12 +26,13 @@ from .conftest import (
     HOST,
     TIMEOUT,
     wait_for_port,
-    wait_for_members,
+    wait_for_services,
     silence_subprocess,
     quiet_kill,
     proc_router,
-    proc_worker,
 )
+
+ECHO = "hs-echo"
 
 # Above the old fixed ``bcast_conns: [512]`` cap so a silent skip would fail.
 N_BROADCAST_PEERS = 520
@@ -41,22 +42,21 @@ _BROADCAST_JOIN_TIMEOUT = 60.0
 # ── subprocess helpers ─────────────────────────────────────────────────────────
 
 
-def _echo_worker(runtime: str, port: int, name: str = "hs-echo-worker") -> None:
+def _echo_service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(ECHO)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    client = Client(
-        app_name=name, workers=1, transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    client.connect()
+    service.connect_to_router(TCPTransport(HOST, port), workers=1, runtime=runtime)
     try:
-        client.join()
+        service.join()
     finally:
-        client.stop()
+        service.stop()
 
 
 # ── fixtures ───────────────────────────────────────────────────────────────────
@@ -80,15 +80,15 @@ def router_port(free_port):
 
 @pytest.fixture
 def router_with_echo(router_port):
-    wproc = mp.Process(
-        target=_echo_worker,
-        args=(active_runtime(), router_port, "hs-echo-worker"),
+    sproc = mp.Process(
+        target=_echo_service,
+        args=(active_runtime(), router_port),
         daemon=True,
     )
-    wproc.start()
-    wait_for_members(router_port, {"hs-echo-worker"})
+    sproc.start()
+    wait_for_services(router_port, ECHO)
     yield router_port
-    quiet_kill(wproc)
+    quiet_kill(sproc)
 
 
 # ── malformed handshake ────────────────────────────────────────────────────────
@@ -103,13 +103,8 @@ class TestMalformedHandshake:
         from daffi._serialization import SerdeFormat
 
         port = router_with_echo
-        attacker = Client(
-            app_name="hs-attacker",
-            workers=1,
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = attacker.connect()
+        attacker = Client()
+        attacker.connect(TCPTransport(HOST, port), runtime=active_runtime())
         try:
             # Already-connected client sends a second HANDSHAKE with garbage
             # payload — hits RouterHandler.onHandshake's fromJson catch path.
@@ -130,15 +125,10 @@ class TestMalformedHandshake:
             attacker.stop()
 
         # If the router mutex were still held, this connect / rpc would hang.
-        survivor = Client(
-            app_name="hs-survivor",
-            workers=1,
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = survivor.connect()
+        survivor = Client()
+        conn = survivor.connect(TCPTransport(HOST, port), runtime=active_runtime())
         try:
-            assert conn.rpc(timeout=TIMEOUT).echo("still-alive") == "still-alive"
+            assert conn.rpc(ECHO, timeout=TIMEOUT).echo("still-alive") == "still-alive"
         finally:
             survivor.stop()
 
@@ -148,15 +138,10 @@ class TestMalformedHandshake:
         from daffi._serialization import SerdeFormat
 
         port = router_with_echo
-        client = Client(
-            app_name="hs-rpc-client",
-            workers=1,
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
         try:
-            assert conn.rpc(timeout=TIMEOUT).echo("before") == "before"
+            assert conn.rpc(ECHO, timeout=TIMEOUT).echo("before") == "before"
 
             send_message_from_client(
                 data=b"not-json-at-all",
@@ -171,7 +156,7 @@ class TestMalformedHandshake:
             )
             time.sleep(0.2)
 
-            assert conn.rpc(timeout=TIMEOUT).echo("after") == "after"
+            assert conn.rpc(ECHO, timeout=TIMEOUT).echo("after") == "after"
         finally:
             client.stop()
 
@@ -192,13 +177,8 @@ class TestJoinBroadcastFanout:
         clients: list = [None] * n
 
         def _start_peer(idx: int) -> None:
-            c = Client(
-                app_name=f"bcast-peer-{idx}",
-                workers=1,
-                transport=TCPTransport(HOST, router_port),
-                runtime=active_runtime(),
-            )
-            conn = c.connect()
+            c = Client(client_name=f"bcast-peer-{idx}")
+            c.connect(TCPTransport(HOST, router_port), runtime=active_runtime())
             if idx < n - 1:
 
                 def _on_added(name: str, _idx=idx) -> None:

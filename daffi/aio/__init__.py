@@ -3,20 +3,21 @@
 
 Import async node classes from here::
 
-    from daffi.aio import AsyncClient, AsyncService, AsyncRouter
+    from daffi.aio import AsyncClient, AsyncService, AsyncServiceGroup, AsyncRouter
     from daffi import TCPTransport, UnixTransport
 
 
-All classes share the same constructor signature as their sync counterparts
-in :mod:`daffi`.  The difference is that lifecycle methods (``connect``,
-``join``, ``stop``) and all RPC call styles are coroutines::
+All classes take the same arguments as their sync counterparts in
+:mod:`daffi`.  The difference is that lifecycle methods (``start``,
+``connect_to_router``, ``connect``, ``join``, ``stop``) and all RPC call
+styles are coroutines::
 
     async def main():
-        client = AsyncClient(app_name="caller", transport=TCPTransport("127.0.0.1", 6000))
-        conn = await client.connect()
+        client = AsyncClient(client_name="caller")
+        conn = await client.connect(TCPTransport("127.0.0.1", 6000))
 
-        result = await conn.rpc(timeout=5).multiply(6, 7)
-        results = await conn.cast().multiply(6, 7)  # {worker: result}
+        result = await conn.rpc("calc", timeout=5).multiply(6, 7)
+        results = await conn.broadcast("calc").multiply(6, 7)  # {node: result}
 
         await client.join()
 
@@ -26,8 +27,8 @@ file-descriptors that asyncio monitors with ``loop.add_reader()``.
 
 from daffi.aio.app import (
     AsyncClient,
-    AsyncService,
     AsyncRouter,
 )
+from daffi.aio._service import AsyncService, AsyncServiceGroup
 
-__all__ = ["AsyncClient", "AsyncService", "AsyncRouter"]
+__all__ = ["AsyncClient", "AsyncService", "AsyncServiceGroup", "AsyncRouter"]

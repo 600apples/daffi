@@ -7,7 +7,7 @@ Each test fails on the behaviour that used to happen:
   a browser page could do it over a WebSocket;
 * one request whose text payload was not valid UTF-8 stopped the
   dispatcher, so the service never answered anything again;
-* two clients in one process deadlocked when a callback of one called the
+* two nodes in one process deadlocked when a callback of one called the
   other: the callback held the only poller thread;
 * after ``start(); stop(); start()`` the second ``stop()`` did nothing and
   the port kept accepting;
@@ -34,12 +34,13 @@ import pytest
 
 from .conftest import (
     HOST,
+    SERVICE,
     proc_router,
     proc_service,
     quiet_kill,
     silence_subprocess,
-    wait_for_members,
     wait_for_port,
+    wait_for_services,
 )
 from .test_hardening import pack_header, ws_upgrade_request
 
@@ -52,36 +53,30 @@ TARGET = "fix-target"
 
 def _proc_target_service(runtime: str, port: int, workers: int, serdes) -> None:
     silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
+    svc = Service(TARGET)
     seen: list = []
 
-    @callback
+    @svc.callback
     def lookup(key):
         return key
 
-    @callback
+    @svc.callback
     def remember(*args, **kwargs):
         seen.append((args, kwargs))
 
-    @callback
+    @svc.callback
     def recall():
         return list(seen)
 
-    @callback
+    @svc.callback
     def add(a: int, b: int) -> int:
         return a + b
 
     transport = TCPTransport(HOST, port)
     transport.websocket_allowed_origins = ["http://localhost"]
-    svc = Service(
-        app_name=TARGET,
-        workers=workers,
-        serdes=serdes,
-        transport=transport,
-        runtime=runtime,
-    )
-    svc.start()
+    svc.start(transport, workers=workers, serdes=serdes, runtime=runtime)
     svc.join()
 
 
@@ -106,21 +101,18 @@ def _start_target(port: int, workers: int = 1, serdes=None) -> mp.Process:
     )
     proc.start()
     wait_for_port(port)
-    wait_for_members(port, {TARGET})
+    wait_for_services(port, TARGET)
     return proc
 
 
 @contextmanager
-def _client(port: int, name: str, *members: str):
+def _client(port: int, *services: str):
     from daffi import Client, TCPTransport
 
-    client = Client(
-        app_name=name, transport=TCPTransport(HOST, port), runtime=active_runtime()
-    )
-    conn = client.connect()
+    client = Client()
+    conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
     try:
-        if members:
-            conn.wait_for_members(*members, timeout=10)
+        conn.wait_for_services(*services, timeout=10)
         yield client, conn
     finally:
         client.stop()
@@ -267,7 +259,7 @@ def _websocket(port: int):
 # ── 1. PICKLE ─────────────────────────────────────────────────────────────────
 
 
-@pytest.fixture(params=[1, 4], ids=["inline", "pool"])
+@pytest.fixture(params=[1, 4], ids=["one-worker", "several-workers"])
 def target(request, free_port):
     from daffi import SerdeFormat
 
@@ -292,22 +284,24 @@ class TestPickleFromWebSocket:
                     _request(
                         7,
                         SerdeFormat.JSON,
-                        "remember",
+                        f"{TARGET}.remember",
                         data,
                         is_bytes,
                         return_result=False,
                     )
                 )
             )
-            with _client(target, "ws-witness", TARGET) as (_, conn):
+            with _client(target, TARGET) as (_, conn):
                 _wait_until(
-                    lambda: conn.rpc(timeout=10, serde=SerdeFormat.PICKLE).recall(),
+                    lambda: conn.rpc(
+                        TARGET, timeout=10, serde=SerdeFormat.PICKLE
+                    ).recall(),
                     10,
                     "the WebSocket request",
                 )
-                assert conn.rpc(timeout=10, serde=SerdeFormat.PICKLE).recall() == [
-                    (("from-ws",), {})
-                ]
+                assert conn.rpc(
+                    TARGET, timeout=10, serde=SerdeFormat.PICKLE
+                ).recall() == [(("from-ws",), {})]
 
     def test_pickle_request_is_refused_and_never_unpickled(self, target, tmp_path):
         from daffi import SerdeFormat
@@ -318,7 +312,7 @@ class TestPickleFromWebSocket:
         with _websocket(target) as sock:
             sock.sendall(
                 _masked_binary_frame(
-                    _request(9, SerdeFormat.PICKLE, "lookup", data, is_bytes)
+                    _request(9, SerdeFormat.PICKLE, f"{TARGET}.lookup", data, is_bytes)
                 )
             )
             uuid, flag, serde, body = _read_message(sock)
@@ -335,16 +329,16 @@ class TestPickleFromWebSocket:
             target=proc_router, args=(active_runtime(), free_port), daemon=True
         )
         router.start()
-        worker = None
+        service = None
         try:
             wait_for_port(free_port)
-            worker = mp.Process(
-                target=_proc_target_worker,
+            service = mp.Process(
+                target=_proc_target_routed_service,
                 args=(active_runtime(), free_port),
                 daemon=True,
             )
-            worker.start()
-            wait_for_members(free_port, {TARGET})
+            service.start()
+            wait_for_services(free_port, TARGET)
             marker = tmp_path / "unpickled"
             data, is_bytes = Serializer.serialize(
                 SerdeFormat.PICKLE, _Booby(str(marker))
@@ -352,7 +346,9 @@ class TestPickleFromWebSocket:
             with _websocket(free_port) as sock:
                 sock.sendall(
                     _masked_binary_frame(
-                        _request(11, SerdeFormat.PICKLE, "lookup", data, is_bytes)
+                        _request(
+                            11, SerdeFormat.PICKLE, f"{TARGET}.lookup", data, is_bytes
+                        )
                     )
                 )
                 uuid, flag, _, body = _read_message(sock)
@@ -361,28 +357,27 @@ class TestPickleFromWebSocket:
             time.sleep(0.3)
             assert not marker.exists()
         finally:
-            if worker is not None:
-                quiet_kill(worker)
+            if service is not None:
+                quiet_kill(service)
             quiet_kill(router)
 
 
-def _proc_target_worker(runtime: str, port: int) -> None:
+def _proc_target_routed_service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(TARGET)
+
+    @svc.callback
     def lookup(key):
         return key
 
-    client = Client(
-        app_name=TARGET, transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    client.connect()
-    client.join()
+    svc.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
+    svc.join()
 
 
 class TestSerdesAllowList:
-    @pytest.mark.parametrize("workers", [1, 4], ids=["inline", "pool"])
+    @pytest.mark.parametrize("workers", [1, 4], ids=["one-worker", "several-workers"])
     def test_refused_formats_are_never_decoded(self, free_port, tmp_path, workers):
         from daffi import SerdeFormat
         from daffi.exceptions import RemoteCallError
@@ -390,16 +385,20 @@ class TestSerdesAllowList:
         proc = _start_target(free_port, workers, serdes=[SerdeFormat.JSON])
         try:
             marker = tmp_path / "unpickled"
-            with _client(free_port, "allow-list", TARGET) as (_, conn):
+            with _client(free_port, TARGET) as (_, conn):
                 with pytest.raises(RemoteCallError, match="PICKLE") as info:
-                    conn.rpc(timeout=10, serde=SerdeFormat.PICKLE).lookup(
+                    conn.rpc(TARGET, timeout=10, serde=SerdeFormat.PICKLE).lookup(
                         _Booby(str(marker))
                     )
                 assert type(info.value).__name__ == "SerdeNotAllowed"
                 with pytest.raises(RemoteCallError) as info:
-                    conn.rpc(timeout=10, serde=SerdeFormat.OPAQUE).lookup(b"raw")
+                    conn.rpc(TARGET, timeout=10, serde=SerdeFormat.OPAQUE).lookup(
+                        b"raw"
+                    )
                 assert type(info.value).__name__ == "SerdeNotAllowed"
-                assert conn.rpc(timeout=10, serde=SerdeFormat.JSON).add(2, 3) == 5
+                assert (
+                    conn.rpc(TARGET, timeout=10, serde=SerdeFormat.JSON).add(2, 3) == 5
+                )
             assert not marker.exists(), "a refused PICKLE payload was unpickled"
         finally:
             quiet_kill(proc)
@@ -408,17 +407,21 @@ class TestSerdesAllowList:
         from daffi import Service, SerdeFormat, TCPTransport
         from daffi.exceptions import InitializationError
 
+        svc = Service("serdes-check")
         for bad in ("json", [99], [], 5):
             with pytest.raises(InitializationError):
-                Service(
-                    transport=TCPTransport(HOST, free_port),
+                svc.start(
+                    TCPTransport(HOST, free_port),
                     runtime=active_runtime(),
                     serdes=bad,
                 )
-        svc = Service(transport=TCPTransport(HOST, free_port), runtime=active_runtime())
-        assert svc.serdes == SerdeFormat.ALL
+        svc.start(TCPTransport(HOST, free_port), runtime=active_runtime())
+        try:
+            assert svc._daffi_node.serdes == SerdeFormat.ALL
+        finally:
+            svc.stop()
 
-    @pytest.mark.parametrize("workers", [1, 4], ids=["inline", "pool"])
+    @pytest.mark.parametrize("workers", [1, 4], ids=["one-worker", "several-workers"])
     def test_pickle_is_refused_when_serdes_is_safe(self, free_port, tmp_path, workers):
         """A customer who sets serdes=SAFE must not unpickle a PICKLE request."""
         from daffi import SerdeFormat
@@ -427,13 +430,13 @@ class TestSerdesAllowList:
         proc = _start_target(free_port, workers, serdes=SerdeFormat.SAFE)
         try:
             marker = tmp_path / "unpickled"
-            with _client(free_port, "safe-serdes", TARGET) as (_, conn):
+            with _client(free_port, TARGET) as (_, conn):
                 with pytest.raises(RemoteCallError, match="PICKLE") as info:
-                    conn.rpc(timeout=10, serde=SerdeFormat.PICKLE).lookup(
+                    conn.rpc(TARGET, timeout=10, serde=SerdeFormat.PICKLE).lookup(
                         _Booby(str(marker))
                     )
                 assert type(info.value).__name__ == "SerdeNotAllowed"
-                assert conn.rpc(timeout=10).add(2, 3) == 5
+                assert conn.rpc(TARGET, timeout=10).add(2, 3) == 5
             assert not marker.exists(), "a refused PICKLE payload was unpickled"
         finally:
             quiet_kill(proc)
@@ -447,21 +450,21 @@ def test_invalid_utf8_text_does_not_stop_the_service(target):
     from daffi import SerdeFormat
     from daffi._bindings import MessageFlag, send_message_from_client
 
-    with _client(target, "bad-utf8", TARGET) as (client, conn):
+    with _client(target, TARGET) as (client, conn):
         for _ in range(3):
             send_message_from_client(
                 data=b"\xff\xfe",
                 flag=MessageFlag.REQUEST,
                 serde=SerdeFormat.OPAQUE,
                 receiver="",
-                func_name="remember",
+                func_name=f"{TARGET}.remember",
                 return_result=False,
                 conn_num=client._conn_num,
                 is_bytes=False,
             )
-        assert conn.rpc(timeout=10).add(20, 22) == 42
+        assert conn.rpc(TARGET, timeout=10).add(20, 22) == 42
         assert (
-            conn.rpc(timeout=10, serde=SerdeFormat.PICKLE).recall()
+            conn.rpc(TARGET, timeout=10, serde=SerdeFormat.PICKLE).recall()
             == [((b"\xff\xfe",), {})] * 3
         )
 
@@ -474,41 +477,39 @@ def test_callback_can_call_a_client_in_the_same_process(free_port, hops):
     rt = active_runtime()
     script = f"""
 import threading, time
-from daffi import Client, Router, TCPTransport, callback, dfcore
+from daffi import Client, Router, Service, TCPTransport, dfcore
 dfcore.setRuntime({rt!r})
-conns = {{}}
 
-@callback
 def bounce(path):
     if not path:
         return "done"
-    return conns["C"].rpc(timeout=10, receiver=path[0]).bounce(path[1:])
+    return conn.rpc(path[0], timeout=10).bounce(path[1:])
 
-router = Router(transport=TCPTransport("127.0.0.1", {free_port}), runtime={rt!r})
-router.start()
-clients = []
-for name in ("A", "B", "C"):
-    client = Client(app_name=name, transport=TCPTransport("127.0.0.1", {free_port}), runtime={rt!r})
-    conns[name] = client.connect()
-    clients.append(client)
-conns["C"].wait_for_members("A", "B", timeout=10)
+transport = TCPTransport("127.0.0.1", {free_port})
+router = Router()
+router.start(transport, runtime={rt!r})
+services = [Service(name, callbacks=[bounce]) for name in ("A", "B")]
+for service in services:
+    # With 3 hops each service is called again while its first call waits.
+    service.connect_to_router(transport, workers={(hops + 1) // 2}, runtime={rt!r})
+client = Client()
+conn = client.connect(transport, runtime={rt!r})
+conn.wait_for_services("A", "B", timeout=10)
 path = (["B", "A"] * 2)[:{hops}]
 started = time.monotonic()
 for _ in range(10):
-    assert conns["C"].rpc(timeout=10, receiver="A").bounce(path) == "done"
+    assert conn.rpc("A", timeout=10).bounce(path) == "done"
 print("took", round(time.monotonic() - started, 2), flush=True)
-time.sleep(0.3)
 print("pollers", sum(t.name == "daffi-poller" for t in threading.enumerate()), flush=True)
-for client in clients:
-    client.stop()
-router.stop()
+for node in (client, *services, router):
+    node.stop()
 """
     code, output = _run_script(script)
     assert code == 0, output
     took = float(output.split("took ")[1].split()[0])
     assert took < 5, output
-    # The threads that handed polling off exit once their callback returns.
-    assert int(output.split("pollers ")[1].split()[0]) <= 2, output
+    # A call that waits for another one never takes the poller with it.
+    assert int(output.split("pollers ")[1].split()[0]) == 1, output
 
 
 # ── 4. restart ────────────────────────────────────────────────────────────────
@@ -516,18 +517,14 @@ router.stop()
 
 @pytest.mark.parametrize("kind", ["Service", "Router"])
 def test_server_restarted_after_stop_stops_again(free_port, kind):
-    import daffi
-    from daffi import TCPTransport
+    from daffi import Router, Service, TCPTransport
 
-    server = getattr(daffi, kind)(
-        app_name=f"restart-{kind.lower()}",
-        transport=TCPTransport(HOST, free_port),
-        runtime=active_runtime(),
-    )
-    server.start()
+    server = Router() if kind == "Router" else Service("restarted")
+    transport = TCPTransport(HOST, free_port)
+    server.start(transport, runtime=active_runtime())
     server.stop()
     _wait_until(lambda: not _accepts(free_port), 5, "the first stop to close the port")
-    server.start()
+    server.start(transport, runtime=active_runtime())
     try:
         assert _accepts(free_port)
         joiner = threading.Thread(target=server.join, daemon=True)
@@ -550,17 +547,15 @@ def test_client_reconnected_after_stop_works(free_port):
     proc.start()
     try:
         wait_for_port(free_port)
-        wait_for_members(free_port, {"integ-service"})
-        client = Client(
-            app_name="reconnect-after-stop",
-            transport=TCPTransport(HOST, free_port),
-            runtime=active_runtime(),
-        )
+        wait_for_services(free_port, SERVICE)
+        client = Client()
         for round_ in range(2):
-            conn = client.connect()
+            conn = client.connect(
+                TCPTransport(HOST, free_port), runtime=active_runtime()
+            )
             try:
-                conn.wait_for_members("integ-service", timeout=10)
-                assert conn.rpc(timeout=10).add(round_, 1) == round_ + 1
+                conn.wait_for_services(SERVICE, timeout=10)
+                assert conn.rpc(SERVICE, timeout=10).add(round_, 1) == round_ + 1
                 joiner = threading.Thread(target=client.join, daemon=True)
                 joiner.start()
                 joiner.join(0.3)
@@ -581,19 +576,20 @@ def test_client_reconnected_after_stop_works(free_port):
 def test_rpc_nowait_sends_one_call_with_all_arguments(target):
     from daffi import SerdeFormat
 
-    with _client(target, "nowait-caller", TARGET) as (_, conn):
-        conn.rpc_nowait().remember(["a", "b", "c"], tag="x")
-        conn.rpc_nowait().remember("plain")
-        conn.rpc_nowait().remember(key=[1, 2])
+    with _client(target, TARGET) as (_, conn):
+        conn.rpc_nowait(TARGET).remember(["a", "b", "c"], tag="x")
+        conn.rpc_nowait(TARGET).remember("plain")
+        conn.rpc_nowait(TARGET).remember(key=[1, 2])
         _wait_until(
-            lambda: len(conn.rpc(timeout=10, serde=SerdeFormat.PICKLE).recall()) >= 3,
+            lambda: len(conn.rpc(TARGET, timeout=10, serde=SerdeFormat.PICKLE).recall())
+            >= 3,
             10,
             "the calls",
         )
         time.sleep(0.2)
-        # A pool may run them in any order.
+        # Several workers may run them in any order.
         assert sorted(
-            conn.rpc(timeout=10, serde=SerdeFormat.PICKLE).recall(), key=repr
+            conn.rpc(TARGET, timeout=10, serde=SerdeFormat.PICKLE).recall(), key=repr
         ) == sorted(
             [
                 ((["a", "b", "c"],), {"tag": "x"}),

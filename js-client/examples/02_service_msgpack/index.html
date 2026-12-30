@@ -67,10 +67,10 @@
     log(`Connecting to ${url} …`, 'inf');
     try {
       const client = new DaffiClient('browser-mp-client', {
-        wsUrl: url,
+        serde: 'msgpack',  // for every call that does not name its own
       });
       client.addEventHandler(e => log(`event: ${e.member} → ${e.type}`, 'inf'));
-      conn = await client.connect();
+      conn = await client.connect(url);
       log('Connected!', 'ok');
       ['btnCompute','btnEcho','btnDisconnect'].forEach(id => document.getElementById(id).disabled = false);
       document.getElementById('btnConnect').disabled = true;
@@ -93,7 +93,7 @@
     const data = { values };
     log(`→ compute(${JSON.stringify(data)}) …`);
     try {
-      const result = await conn.rpc({ serde: 'msgpack', timeout: 5000 }).compute(data);
+      const result = await conn.rpc('demo', { timeout: 5000 }).compute(data);
       log(`← compute = ${JSON.stringify(result)}`, 'ok');
     } catch (err) { log(`Error: ${err}`, 'err'); }
   };
@@ -104,7 +104,7 @@
     catch { log('Invalid JSON in echo payload', 'err'); return; }
     log(`→ echo(${JSON.stringify(payload)}) …`);
     try {
-      const result = await conn.rpc({ serde: 'msgpack', timeout: 5000 }).echo(payload);
+      const result = await conn.rpc('demo', { timeout: 5000 }).echo(payload);
       log(`← echo = ${JSON.stringify(result)}`, 'ok');
     } catch (err) { log(`Error: ${err}`, 'err'); }
   };

@@ -1,5 +1,5 @@
 """
-Async integration test: cast() result grows as async workers join dynamically.
+Async integration test: broadcast() result grows as copies of a service join.
 
 Mirrors tests/integration/test_dynamic_cast.py using daffi.aio.
 """
@@ -13,35 +13,33 @@ import time
 
 import pytest
 
+from daffi import TCPTransport
+from daffi.aio import AsyncClient, AsyncService
+
 from .conftest import (
     HOST,
+    SERVICE,
     TIMEOUT,
+    wait_for_copies,
     wait_for_port,
-    wait_for_members,
     silence_subprocess,
     quiet_kill,
     proc_router,
 )
 
 
-def _process_worker(runtime: str, port: int, worker_id: int) -> None:
+def _process_service(runtime: str, port: int, copy_id: int) -> None:
     silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncClient
+        service = AsyncService(SERVICE)
 
-        @callback
+        @service.callback
         async def process(data):
-            return {"result": data, "worker": worker_id}
+            return {"result": data, "copy": copy_id}
 
-        client = AsyncClient(
-            app_name=f"dyn-aio-worker-{worker_id}",
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-        )
-        await client.connect()
-        await client.join()
+        await service.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
+        await service.join()
 
     asyncio.run(_main())
 
@@ -64,74 +62,68 @@ def router_only(free_port):
 
 
 @pytest.mark.asyncio
-class TestDynamicCastAsync:
+class TestDynamicBroadcastAsync:
 
-    async def test_cast_grows_as_workers_join(self, router_only):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="dyn-aio-caller",
-            transport=TCPTransport(HOST, router_only),
-            runtime=active_runtime(),
+    async def test_broadcast_grows_as_copies_join(self, router_only):
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, router_only), runtime=active_runtime()
         )
-        conn = await client.connect()
-        worker_procs = []
+        service_procs = []
 
         try:
             for i in range(3):
                 proc = mp.Process(
-                    target=_process_worker,
+                    target=_process_service,
                     args=(active_runtime(), router_only, i),
                     daemon=True,
                 )
                 proc.start()
-                worker_procs.append(proc)
+                service_procs.append(proc)
 
-                # Wait until this worker is registered.
-                await conn.wait_for_members(f"dyn-aio-worker-{i}", timeout=15)
+                # Wait until this copy is registered.
+                await asyncio.to_thread(wait_for_copies, router_only, SERVICE, i + 1)
 
-                results = await conn.cast(timeout=TIMEOUT).process(f"data-{i}")
+                results = await conn.broadcast(SERVICE, timeout=TIMEOUT).process(
+                    f"data-{i}"
+                )
                 assert len(results) == i + 1, (
-                    f"After worker {i} joined, expected {i + 1} results, "
+                    f"After copy {i} joined, expected {i + 1} results, "
                     f"got {len(results)}: {list(results)}"
                 )
-                for name, val in results.items():
+                for val in results.values():
                     assert isinstance(val, dict)
                     assert val["result"] == f"data-{i}"
         finally:
             await client.stop()
-            for p in worker_procs:
+            for p in service_procs:
                 quiet_kill(p)
 
-    async def test_result_keys_are_worker_names(self, router_only):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="dyn-aio-names",
-            transport=TCPTransport(HOST, router_only),
-            runtime=active_runtime(),
+    async def test_each_copy_has_its_own_result_key(self, router_only):
+        """The keys tell the copies apart and stay the same between calls."""
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, router_only), runtime=active_runtime()
         )
-        conn = await client.connect()
-        worker_procs = []
+        service_procs = []
 
         try:
             for i in range(2):
                 proc = mp.Process(
-                    target=_process_worker,
+                    target=_process_service,
                     args=(active_runtime(), router_only, i),
                     daemon=True,
                 )
                 proc.start()
-                worker_procs.append(proc)
-            await conn.wait_for_members(
-                "dyn-aio-worker-0", "dyn-aio-worker-1", timeout=15
-            )
+                service_procs.append(proc)
+            await asyncio.to_thread(wait_for_copies, router_only, SERVICE, 2)
 
-            results = await conn.cast(timeout=TIMEOUT).process("name-check")
-            assert set(results.keys()) == {"dyn-aio-worker-0", "dyn-aio-worker-1"}
+            results = await conn.broadcast(SERVICE, timeout=TIMEOUT).process("name")
+            assert len(results) == 2
+            assert {v["copy"] for v in results.values()} == {0, 1}
+            again = await conn.broadcast(SERVICE, timeout=TIMEOUT).process("name")
+            assert again == results
         finally:
             await client.stop()
-            for p in worker_procs:
+            for p in service_procs:
                 quiet_kill(p)

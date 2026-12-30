@@ -1,12 +1,12 @@
 """
-daffi.aio parallel long-tasks benchmark — async concurrent slow callbacks.
+daffi.aio parallel long-tasks benchmark — async concurrent slow methods.
 
 Mirror of ``tests/perf/parallel_long_tasks_benchmark.py`` using the async
 interface.  This version demonstrates a key advantage of asyncio over threads:
 
-  * The worker registers an **``async def slow_job``** that calls
+  * The service offers an **``async def slow_job``** that calls
     ``await asyncio.sleep(SLEEP_SECONDS)`` instead of ``time.sleep()``.
-  * With ``workers=N_TASKS`` the worker runs N_TASKS asyncio *tasks* in
+  * With ``workers=N_TASKS`` the service runs N_TASKS asyncio *tasks* in
     parallel — each task yields at ``await asyncio.sleep`` so the event loop
     remains responsive throughout.
   * The callers fire N_TASKS simultaneous RPCs via ``asyncio.gather`` (no OS
@@ -14,12 +14,12 @@ interface.  This version demonstrates a key advantage of asyncio over threads:
 
 Topology
 --------
-  N_TASKS async callers  →  AsyncRouter  →  AsyncWorker (workers=N_TASKS)
+  N_TASKS async callers  →  AsyncRouter  →  AsyncService (workers=N_TASKS)
 
 Expected behaviour
 ------------------
 All N_TASKS ``slow_job`` calls execute *concurrently* inside a single OS
-thread on the worker (no GIL contention, no thread overhead).  The wall time
+thread of the service (no GIL contention, no thread overhead).  The wall time
 should be just over SLEEP_SECONDS, not N_TASKS × SLEEP_SECONDS.
 
 Assertion
@@ -61,6 +61,7 @@ SLEEP_SECONDS = 120.0
 SLACK_SECONDS = 2.0
 RPC_TIMEOUT = SLEEP_SECONDS + 60
 HOST = "127.0.0.1"
+SERVICE = "longtask"  # what clients call: conn.rpc(SERVICE)
 
 # ── subprocess silence helpers ────────────────────────────────────────────────
 
@@ -127,78 +128,53 @@ def _proc_router(runtime: str, port: int) -> None:
         from daffi.aio import AsyncRouter
         from daffi import TCPTransport
 
-        router = AsyncRouter(
-            app_name="longtask-router-aio",
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-        )
-        await router.start()
+        router = AsyncRouter()
+        await router.start(TCPTransport(HOST, port), runtime=runtime)
         await router.join()
 
     asyncio.run(_main())
 
 
-def _proc_worker(runtime: str, port: int, sleep_s: float, n_workers: int) -> None:
-    """AsyncWorker with *n_workers* concurrent asyncio tasks and an async slow_job."""
+def _proc_routed_service(
+    runtime: str, port: int, sleep_s: float, n_workers: int
+) -> None:
+    """AsyncService with *n_workers* concurrent asyncio tasks and an async slow_job."""
     _silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncClient
+        from daffi import TCPTransport
+        from daffi.aio import AsyncService
 
-        @callback
+        service = AsyncService(SERVICE)
+
+        @service.callback
         async def slow_job(task_id: int) -> dict:
             # ``await asyncio.sleep`` yields the event loop so other tasks
             # can run concurrently — no OS threads needed for parallelism.
             await asyncio.sleep(sleep_s)
             return {"task_id": task_id, "slept_s": sleep_s}
 
-        client = AsyncClient(
-            app_name="longtask-worker-aio",
-            workers=n_workers,
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
+        await service.connect_to_router(
+            TCPTransport(HOST, port), workers=n_workers, runtime=runtime
         )
-        await client.connect()
-        await client.join()
+        await service.join()
 
     asyncio.run(_main())
 
 
-# ── worker readiness probe ─────────────────────────────────────────────────────
+# ── service readiness probe ─────────────────────────────────────────────────────
 
 
-def _wait_for_worker(port: int, timeout: float = 30.0) -> None:
-    """Block (sync) until the longtask-worker-aio is visible with 'slow_job'."""
+def _wait_for_service(port: int, timeout: float = 30.0) -> None:
+    """Block until the service is offered on the router at *port*."""
     from daffi import Client, TCPTransport
-    from daffi._bindings import get_available_members
 
-    probe = Client(
-        app_name="longtask-probe-aio",
-        transport=TCPTransport(HOST, port),
-        runtime=active_runtime(),
-    )
-    probe.connect()
-    conn_num = probe._conn_num
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        members = get_available_members(conn_num)
-        ready = any(
-            "slow_job" in (m.get("methods") or [])
-            for m in members
-            if m.get("name") != probe.app_name
-        )
-        if ready:
-            probe.stop()
-            time.sleep(0.1)
-            return
-        time.sleep(0.2)
-
-    probe.stop()
-    raise TimeoutError(
-        f"longtask-worker-aio did not register 'slow_job' within {timeout}s"
-    )
+    probe = Client()
+    conn = probe.connect(TCPTransport(HOST, port), runtime=active_runtime())
+    try:
+        conn.wait_for_services(SERVICE, timeout=timeout)
+    finally:
+        probe.stop()
 
 
 # ── caller load ───────────────────────────────────────────────────────────────
@@ -216,12 +192,8 @@ async def _run_callers(port: int, n_tasks: int) -> float:
     # Connect all callers before the measurement window.
     callers: list[tuple] = []
     for i in range(n_tasks):
-        c = AsyncClient(
-            app_name=f"longtask-caller-{i}-aio",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = await c.connect()
+        c = AsyncClient()
+        conn = await c.connect(TCPTransport(HOST, port), runtime=active_runtime())
         callers.append((c, conn))
 
     results: list = [None] * n_tasks
@@ -233,7 +205,7 @@ async def _run_callers(port: int, n_tasks: int) -> float:
     async def _call(idx: int, client, conn) -> None:
         try:
             await barrier.wait()  # all tasks released together
-            rpc = conn.rpc(timeout=RPC_TIMEOUT)
+            rpc = conn.rpc(SERVICE, timeout=RPC_TIMEOUT)
             result = await rpc.slow_job(idx)
             results[idx] = result
         except Exception as exc:
@@ -265,14 +237,14 @@ async def _run_callers(port: int, n_tasks: int) -> float:
 
 async def run_scenario() -> None:
     label = (
-        f"Parallel long tasks (async) — {N_TASKS} callers → AsyncRouter → AsyncWorker "
+        f"Parallel long tasks (async) — {N_TASKS} callers → AsyncRouter → AsyncService "
         f"(workers={N_TASKS}, job={SLEEP_SECONDS:.0f}s, await asyncio.sleep)"
     )
     sep = "=" * 78
     print(f"\n{sep}")
     print(f"  {label}")
     print(
-        f"  All {N_TASKS} jobs run concurrently via asyncio — zero OS threads on caller/worker."
+        f"  All {N_TASKS} jobs run concurrently via asyncio — zero OS threads on caller/service."
     )
     print(
         f"  Expected wall time: ~{SLEEP_SECONDS:.0f}s  (max: {SLEEP_SECONDS + SLACK_SECONDS:.0f}s)"
@@ -288,8 +260,8 @@ async def run_scenario() -> None:
         ),
         daemon=True,
     )
-    worker_proc = mp.Process(
-        target=_proc_worker,
+    service_proc = mp.Process(
+        target=_proc_routed_service,
         args=(active_runtime(), port, SLEEP_SECONDS, N_TASKS),
         daemon=True,
     )
@@ -297,10 +269,10 @@ async def run_scenario() -> None:
     router_proc.start()
     try:
         _wait_for_port(port)
-        worker_proc.start()
+        service_proc.start()
 
-        print("  Waiting for worker to register 'slow_job'…", end="", flush=True)
-        _wait_for_worker(port)
+        print("  Waiting for the service to register 'slow_job'…", end="", flush=True)
+        _wait_for_service(port)
         print(" done")
 
         print(
@@ -335,7 +307,7 @@ async def run_scenario() -> None:
                 f"Expected ~{lo:.0f}s; got +{wall - lo:.1f}s overshoot."
             )
     finally:
-        _quiet_kill(worker_proc)
+        _quiet_kill(service_proc)
         _quiet_kill(router_proc)
 
 

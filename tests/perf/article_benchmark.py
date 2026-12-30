@@ -1,11 +1,11 @@
 """
-Current benchmark for the Daffi 4.0 article.
+Benchmark of the Daffi article.
 
 The older scripts in this directory still run, but they are not one dataset:
 
 * most of them time every call and sum those samples, so the reported
   calls/s includes the timer and is not wall-clock throughput
-* several still use PICKLE as the Daffi baseline; 4.0's default is MSGPACK
+* several still use PICKLE as the Daffi baseline; the default is MSGPACK
 * nothing writes the machine, the spread across repeats, or one table
 
 This script measures one matrix on loopback TCP with no TLS and writes
@@ -19,7 +19,7 @@ Two kinds of work are kept apart, because they are not the same CPU cost:
   (Daffi MSGPACK / PICKLE / JSON, RPyC brine, Pyro5 serpent, ZeroRPC)
 
 Daffi runs as a user gets it by default: ``runtime="threads"``, ``workers=1``
-(the callback runs inline on the connection). gRPC is on the fast path
+(one thread runs the calls one after another). gRPC is on the fast path
 from ``grpc_benchmark.py`` (no per-call deadline, retries off, registered
 method). Throughput is the wall clock of the call loop. p50 and p99 come
 from a second pass that timestamps each call, and only for the sequential
@@ -66,6 +66,7 @@ _OUT_DIR = _PERF_DIR / "results"
 _ERR = Path("/tmp/daffi-article-bench.err")
 
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 RUNTIME = "threads"
 TIMEOUT = 30
 
@@ -79,7 +80,11 @@ _GRPC_LATENCY = (
     ("grpc.dns_enable_txt_queries", 0),
 )
 _GRPC_THROUGHPUT = tuple(
-    ("grpc.optimization_target", "throughput") if key == "grpc.optimization_target" else (key, value)
+    (
+        ("grpc.optimization_target", "throughput")
+        if key == "grpc.optimization_target"
+        else (key, value)
+    )
     for key, value in _GRPC_LATENCY
 )
 _GRPC_METHOD = "/daffi.perf.Echo/Echo"
@@ -243,19 +248,15 @@ def _boot_daffi() -> None:
 
 def _serve_daffi(port: int) -> None:
     _boot_daffi()
-    from daffi import Service, TCPTransport, callback
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="article-svc",
-        transport=TCPTransport(HOST, port),
-        runtime=RUNTIME,
-        workers=1,
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), workers=1, runtime=RUNTIME)
     svc.join()
 
 
@@ -263,31 +264,23 @@ def _serve_router(port: int) -> None:
     _boot_daffi()
     from daffi import Router, TCPTransport
 
-    router = Router(
-        app_name="article-router",
-        transport=TCPTransport(HOST, port),
-        runtime=RUNTIME,
-    )
-    router.start()
+    router = Router()
+    router.start(TCPTransport(HOST, port), runtime=RUNTIME)
     router.join()
 
 
-def _serve_worker(port: int) -> None:
+def _serve_routed_service(port: int) -> None:
     _boot_daffi()
-    from daffi import Client, TCPTransport, callback
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    client = Client(
-        app_name="article-worker",
-        transport=TCPTransport(HOST, port),
-        runtime=RUNTIME,
-        workers=1,
-    )
-    client.connect()
-    client.join()
+    service.connect_to_router(TCPTransport(HOST, port), workers=1, runtime=RUNTIME)
+    service.join()
 
 
 def _serve_grpc_sync(port: int, options: tuple, pool: int, proto: bool) -> None:
@@ -468,15 +461,15 @@ def _finish(closes: list) -> None:
         raise errors[0]
 
 
-def _daffi_call(port: int, serde: int, payload, app_name: str):
+def _daffi_call(port: int, serde: int, payload):
     from daffi import Client, TCPTransport
 
-    client = Client(
-        app_name=app_name,
-        transport=TCPTransport(HOST, port),
-        runtime=RUNTIME,
+    client = Client()
+    echo = (
+        client.connect(TCPTransport(HOST, port), runtime=RUNTIME)
+        .rpc(SERVICE, timeout=TIMEOUT, serde=serde)
+        .echo
     )
-    echo = client.connect().rpc(timeout=TIMEOUT, serde=serde).echo
     return (lambda: echo(payload)), client.stop
 
 
@@ -486,13 +479,13 @@ def _open_daffi(serde: int, payload, via_router: bool):
     if via_router:
         procs.spawn(_proc, (_serve_router, port))
         _wait_for_port(port)
-        procs.spawn(_proc, (_serve_worker, port))
+        procs.spawn(_proc, (_serve_routed_service, port))
         time.sleep(0.3)
     else:
         procs.spawn(_proc, (_serve_daffi, port))
         _wait_for_port(port)
         time.sleep(0.1)
-    call, stop = _daffi_call(port, serde, payload, "article-client")
+    call, stop = _daffi_call(port, serde, payload)
     return call, [stop, procs.close]
 
 
@@ -519,6 +512,7 @@ def _open_grpc(payload: bytes, proto: bool, latency: bool):
 
         def call():
             return stub.Echo(request).data
+
     else:
         rpc = channel.unary_unary(_GRPC_METHOD, _registered_method=True)
 
@@ -626,7 +620,9 @@ def _open_zerorpc(payload):
     return (lambda: client.echo(payload)), [client.close, procs.close]
 
 
-def _sequential(opener, payload, calls: int, warmup: int, repeats: int, percentiles: bool) -> dict:
+def _sequential(
+    opener, payload, calls: int, warmup: int, repeats: int, percentiles: bool
+) -> dict:
     rates: list[float] = []
     avgs: list[float] = []
     p50s: list[float] = []
@@ -657,7 +653,7 @@ def _sequential(opener, payload, calls: int, warmup: int, repeats: int, percenti
     }
 
 
-def _parallel_threads(n_clients: int, n_calls: int, make_worker) -> tuple[float, float]:
+def _parallel_threads(n_clients: int, n_calls: int, make_client) -> tuple[float, float]:
     per = [None] * n_clients
     starts = [None] * n_clients
     ends = [None] * n_clients
@@ -667,7 +663,7 @@ def _parallel_threads(n_clients: int, n_calls: int, make_worker) -> tuple[float,
     def run(idx: int) -> None:
         close = None
         try:
-            call, close = make_worker(idx)
+            call, close = make_client(idx)
             barrier.wait(timeout=120)
             started = time.perf_counter()
             for _ in range(n_calls):
@@ -689,7 +685,9 @@ def _parallel_threads(n_clients: int, n_calls: int, make_worker) -> tuple[float,
                 except Exception:
                     pass
 
-    threads = [threading.Thread(target=run, args=(i,), daemon=True) for i in range(n_clients)]
+    threads = [
+        threading.Thread(target=run, args=(i,), daemon=True) for i in range(n_clients)
+    ]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -702,7 +700,9 @@ def _parallel_threads(n_clients: int, n_calls: int, make_worker) -> tuple[float,
     return (n_clients * n_calls) / wall, avg_us
 
 
-def _clients_daffi(wire: bytes, n_clients: int, n_calls: int, warmup: int) -> tuple[float, float]:
+def _clients_daffi(
+    wire: bytes, n_clients: int, n_calls: int, warmup: int
+) -> tuple[float, float]:
     from daffi import SerdeFormat
 
     procs = _Procs()
@@ -711,25 +711,29 @@ def _clients_daffi(wire: bytes, n_clients: int, n_calls: int, warmup: int) -> tu
     _wait_for_port(port)
     time.sleep(0.1)
 
-    def make_worker(idx: int):
-        call, stop = _daffi_call(port, SerdeFormat.OPAQUE, wire, f"article-c{idx}")
+    def make_client(idx: int):
+        call, stop = _daffi_call(port, SerdeFormat.OPAQUE, wire)
         _wait_ready(call, wire)
         _warmup(call, warmup)
         return call, stop
 
     try:
-        return _parallel_threads(n_clients, n_calls, make_worker)
+        return _parallel_threads(n_clients, n_calls, make_client)
     finally:
         procs.close()
 
 
-def _clients_grpc(wire: bytes, n_clients: int, n_calls: int, warmup: int, aio: bool) -> tuple[float, float]:
+def _clients_grpc(
+    wire: bytes, n_clients: int, n_calls: int, warmup: int, aio: bool
+) -> tuple[float, float]:
     procs = _Procs()
     port = _free_port()
     if aio:
         procs.spawn(_proc, (_serve_grpc_aio, port))
     else:
-        procs.spawn(_proc, (_serve_grpc_sync, port, _GRPC_THROUGHPUT, max(n_clients, 4), False))
+        procs.spawn(
+            _proc, (_serve_grpc_sync, port, _GRPC_THROUGHPUT, max(n_clients, 4), False)
+        )
     _wait_for_port(port)
     try:
         if aio:
@@ -739,10 +743,12 @@ def _clients_grpc(wire: bytes, n_clients: int, n_calls: int, warmup: int, aio: b
         procs.close()
 
 
-def _clients_grpc_sync(port: int, wire: bytes, n_clients: int, n_calls: int, warmup: int):
+def _clients_grpc_sync(
+    port: int, wire: bytes, n_clients: int, n_calls: int, warmup: int
+):
     import grpc
 
-    def make_worker(idx: int):
+    def make_client(idx: int):
         channel = grpc.insecure_channel(
             f"{HOST}:{port}",
             options=_GRPC_THROUGHPUT,
@@ -758,10 +764,12 @@ def _clients_grpc_sync(port: int, wire: bytes, n_clients: int, n_calls: int, war
         _warmup(call, warmup)
         return call, channel.close
 
-    return _parallel_threads(n_clients, n_calls, make_worker)
+    return _parallel_threads(n_clients, n_calls, make_client)
 
 
-def _clients_grpc_aio(port: int, wire: bytes, n_clients: int, n_calls: int, warmup: int):
+def _clients_grpc_aio(
+    port: int, wire: bytes, n_clients: int, n_calls: int, warmup: int
+):
     import asyncio
     import grpc
 
@@ -816,7 +824,9 @@ def _clients_grpc_aio(port: int, wire: bytes, n_clients: int, n_calls: int, warm
     return asyncio.run(run())
 
 
-def _clients_zmq(wire: bytes, n_clients: int, n_calls: int, warmup: int) -> tuple[float, float]:
+def _clients_zmq(
+    wire: bytes, n_clients: int, n_calls: int, warmup: int
+) -> tuple[float, float]:
     import zmq
 
     procs = _Procs()
@@ -825,7 +835,7 @@ def _clients_zmq(wire: bytes, n_clients: int, n_calls: int, warmup: int) -> tupl
     _wait_for_port(port)
     endpoint = f"tcp://{HOST}:{port}"
 
-    def make_worker(idx: int):
+    def make_client(idx: int):
         ctx = zmq.Context()
         sock = ctx.socket(zmq.DEALER)
         sock.setsockopt(zmq.LINGER, 0)
@@ -846,12 +856,14 @@ def _clients_zmq(wire: bytes, n_clients: int, n_calls: int, warmup: int) -> tupl
         return call, close
 
     try:
-        return _parallel_threads(n_clients, n_calls, make_worker)
+        return _parallel_threads(n_clients, n_calls, make_client)
     finally:
         procs.close()
 
 
-def _clients_rpyc(wire: bytes, n_clients: int, n_calls: int, warmup: int) -> tuple[float, float]:
+def _clients_rpyc(
+    wire: bytes, n_clients: int, n_calls: int, warmup: int
+) -> tuple[float, float]:
     import rpyc
 
     procs = _Procs()
@@ -859,7 +871,7 @@ def _clients_rpyc(wire: bytes, n_clients: int, n_calls: int, warmup: int) -> tup
     procs.spawn(_proc, (_serve_rpyc, port))
     _wait_for_port(port)
 
-    def make_worker(idx: int):
+    def make_client(idx: int):
         conn = rpyc.connect(
             HOST,
             port,
@@ -875,7 +887,7 @@ def _clients_rpyc(wire: bytes, n_clients: int, n_calls: int, warmup: int) -> tup
         return call, conn.close
 
     try:
-        return _parallel_threads(n_clients, n_calls, make_worker)
+        return _parallel_threads(n_clients, n_calls, make_client)
     finally:
         procs.close()
 
@@ -962,19 +974,25 @@ def _run_cell(label: str, fn) -> dict:
     rate = result.get("calls_per_s")
     avg = result.get("avg_latency_us")
     if rate is not None:
-        print(f"   {rate:,.0f} calls/s   avg {avg:,.1f} µs   ({elapsed:.1f}s)", flush=True)
+        print(
+            f"   {rate:,.0f} calls/s   avg {avg:,.1f} µs   ({elapsed:.1f}s)", flush=True
+        )
     return result
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--quick", action="store_true", help="short run, to check that the matrix works")
+    parser.add_argument(
+        "--quick", action="store_true", help="short run, to check that the matrix works"
+    )
     parser.add_argument(
         "--only",
         choices=("all", "bytes", "object", "payload", "clients"),
         default="all",
     )
-    parser.add_argument("--calls", type=int, default=None, help="sequential calls per repeat")
+    parser.add_argument(
+        "--calls", type=int, default=None, help="sequential calls per repeat"
+    )
     parser.add_argument("--repeats", type=int, default=None)
     args = parser.parse_args()
 
@@ -988,6 +1006,7 @@ def main() -> None:
 
         def payload_calls(size: int) -> int:
             return 20 if size >= (1 << 20) else 40
+
     else:
         seq_calls = args.calls or 10_000
         repeats = args.repeats or 3
@@ -1015,9 +1034,9 @@ def main() -> None:
         "environment": environment(),
         "methodology": {
             "daffi": (
-                "4.0 defaults: runtime=threads, workers=1, no TLS. "
+                "5.0 defaults: runtime=threads, workers=1, no TLS. "
                 "MSGPACK is the default codec. OPAQUE ships the buffer unchanged. "
-                "The router row is Client → Router → worker (two TCP hops)."
+                "The router row is Client → Router → Service (two TCP hops)."
             ),
             "others": (
                 "Same host, loopback TCP, no TLS, server in its own process. "
@@ -1086,7 +1105,9 @@ def main() -> None:
                 "bytes",
                 "raw-bytes",
                 name,
-                lambda opener=opener: _sequential(opener, wire, seq_calls, warmup, repeats, True),
+                lambda opener=opener: _sequential(
+                    opener, wire, seq_calls, warmup, repeats, True
+                ),
                 payload_bytes=len(wire),
                 calls=seq_calls,
                 layout="direct",
@@ -1094,9 +1115,21 @@ def main() -> None:
 
     if keep("object"):
         object_specs = (
-            ("Daffi MSGPACK", lambda: _open_daffi(SerdeFormat.MSGPACK, order, False), "direct"),
-            ("Daffi PICKLE", lambda: _open_daffi(SerdeFormat.PICKLE, order, False), "direct"),
-            ("Daffi JSON", lambda: _open_daffi(SerdeFormat.JSON, order, False), "direct"),
+            (
+                "Daffi MSGPACK",
+                lambda: _open_daffi(SerdeFormat.MSGPACK, order, False),
+                "direct",
+            ),
+            (
+                "Daffi PICKLE",
+                lambda: _open_daffi(SerdeFormat.PICKLE, order, False),
+                "direct",
+            ),
+            (
+                "Daffi JSON",
+                lambda: _open_daffi(SerdeFormat.JSON, order, False),
+                "direct",
+            ),
             (
                 "Daffi MSGPACK via Router",
                 lambda: _open_daffi(SerdeFormat.MSGPACK, order, True),
@@ -1111,7 +1144,9 @@ def main() -> None:
                 "object",
                 "structured-object",
                 name,
-                lambda opener=opener: _sequential(opener, order, seq_calls, warmup, repeats, True),
+                lambda opener=opener: _sequential(
+                    opener, order, seq_calls, warmup, repeats, True
+                ),
                 payload_bytes=len(wire),
                 calls=seq_calls,
                 layout=layout,
@@ -1122,8 +1157,14 @@ def main() -> None:
             blob = bytes(size)
             calls = payload_calls(size)
             payload_specs = (
-                ("Daffi OPAQUE", lambda blob=blob: _open_daffi(SerdeFormat.OPAQUE, blob, False)),
-                ("Daffi MSGPACK", lambda blob=blob: _open_daffi(SerdeFormat.MSGPACK, blob, False)),
+                (
+                    "Daffi OPAQUE",
+                    lambda blob=blob: _open_daffi(SerdeFormat.OPAQUE, blob, False),
+                ),
+                (
+                    "Daffi MSGPACK",
+                    lambda blob=blob: _open_daffi(SerdeFormat.MSGPACK, blob, False),
+                ),
                 ("gRPC protobuf", lambda blob=blob: _open_grpc(blob, True, True)),
                 ("ZeroMQ REQ/REP", lambda blob=blob: _open_zmq(blob)),
             )
@@ -1146,23 +1187,33 @@ def main() -> None:
             client_specs = (
                 (
                     "Daffi OPAQUE",
-                    lambda count=count: _clients_daffi(wire, count, client_calls, client_warmup),
+                    lambda count=count: _clients_daffi(
+                        wire, count, client_calls, client_warmup
+                    ),
                 ),
                 (
                     "gRPC raw sync",
-                    lambda count=count: _clients_grpc(wire, count, client_calls, client_warmup, False),
+                    lambda count=count: _clients_grpc(
+                        wire, count, client_calls, client_warmup, False
+                    ),
                 ),
                 (
                     "gRPC raw aio",
-                    lambda count=count: _clients_grpc(wire, count, client_calls, client_warmup, True),
+                    lambda count=count: _clients_grpc(
+                        wire, count, client_calls, client_warmup, True
+                    ),
                 ),
                 (
                     "ZeroMQ DEALER/ROUTER",
-                    lambda count=count: _clients_zmq(wire, count, client_calls, client_warmup),
+                    lambda count=count: _clients_zmq(
+                        wire, count, client_calls, client_warmup
+                    ),
                 ),
                 (
                     "RPyC",
-                    lambda count=count: _clients_rpyc(wire, count, client_calls, client_warmup),
+                    lambda count=count: _clients_rpyc(
+                        wire, count, client_calls, client_warmup
+                    ),
                 ),
             )
             for name, fn in client_specs:
@@ -1170,9 +1221,7 @@ def main() -> None:
                     "clients",
                     "raw-bytes",
                     name,
-                    lambda fn=fn, count=count: _repeat_clients(
-                        fn, repeats
-                    )
+                    lambda fn=fn, count=count: _repeat_clients(fn, repeats)
                     | {"calls": client_calls * count},
                     payload_bytes=len(wire),
                     concurrency=count,

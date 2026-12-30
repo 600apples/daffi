@@ -179,28 +179,14 @@ def wait_message_from_client_store(
     return dfcore.waitMessageFromClientStore(uuid, timeout_ms, conn_num)
 
 
-def call_from_client(
-    data: Union[str, bytes],
-    serde: SerdeFormat,
-    is_bytes: bool,
-    receiver: str,
-    func_name: str,
-    timeout_ms: int,
-    conn_num: int,
-) -> Tuple[int, str, Union[Tuple[Union[bytes, str], int, int], str, None]]:
-    """Send a request and wait up to *timeout_ms* for its response.
-
-    One native call that releases the GIL once, instead of
-    :func:`send_message_from_client` then :func:`wait_message_from_client_store`.
-
-    Returns:
-        ``(uuid, found_receiver, outcome)``; *outcome* is what
-        :func:`wait_message_from_client_store` returns.  After ``None``
-        (timeout) keep waiting for *uuid*, or expire it.
-    """
-    return dfcore.callFromClient(
-        data, serde, is_bytes, receiver, func_name, timeout_ms, conn_num
-    )
+# ``(data, serde, is_bytes, receiver, func_name, timeout_ms, conn_num)`` ->
+# ``(uuid, found_receiver, outcome)``: send a request and wait up to
+# *timeout_ms* for its response.  One native call that releases the GIL once,
+# instead of :func:`send_message_from_client` and then
+# :func:`wait_message_from_client_store`, whose return value is *outcome*.
+# After ``None`` (timeout) keep waiting for *uuid*, or expire it.
+# Not wrapped in a function: every ``rpc()`` call would pay for it.
+call_from_client = dfcore.callFromClient
 
 
 def expire_message(uuid: int, conn_num: int) -> None:
@@ -213,7 +199,7 @@ def missing_members(conn_num: int, names) -> list:
 
     Args:
         conn_num: Native connection handle.
-        names:    Iterable of peer ``app_name`` strings to check.
+        names:    Iterable of peer names to check.
 
     Returns:
         A list of names that are missing (empty when every name is present).
@@ -223,7 +209,7 @@ def missing_members(conn_num: int, names) -> list:
 
 def set_request_fd(conn_num: int, fd: int, *, server_mode: bool) -> None:
     """Register the fd the native layer signals whenever an **incoming request**
-    (a call to one of this connection's ``@callback`` functions) is pushed onto
+    (a call to one of the methods this connection offers) is pushed onto
     the task queue for *conn_num*.
 
     The :class:`~daffi._task_dispatcher.TaskDispatcher` poller blocks on this
@@ -279,7 +265,7 @@ def set_response_fd(conn_num: int, fd: int) -> None:
 def set_service_methods(methods: str, conn_num: int) -> None:
     """Notify the native layer of the methods this service exposes.
 
-    Called after every new ``@callback`` registration so that the router can
+    Called whenever the methods of a node change so that the router can
     route requests to this service.
 
     Args:

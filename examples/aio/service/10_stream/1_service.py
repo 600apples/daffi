@@ -8,13 +8,15 @@ Run first, then run 2_client.py.
 """
 
 import asyncio
-from daffi import callback, TCPTransport
+from daffi import TCPTransport
 from daffi.aio import AsyncService
 
 _chunks: list[bytes] = []
 
+service = AsyncService("files")
 
-@callback
+
+@service.callback
 async def receive_chunk(data: bytes) -> None:
     _chunks.append(data)
     total = sum(len(c) for c in _chunks)
@@ -26,12 +28,9 @@ async def receive_chunk(data: bytes) -> None:
 
 
 async def main():
-    svc = AsyncService(
-        app_name="stream-service", transport=TCPTransport("0.0.0.0", 5010)
-    )
-    await svc.start()
+    await service.start(TCPTransport("0.0.0.0", 5010))
     print("Service running on 0.0.0.0:5010 — press Ctrl+C to stop.")
-    await svc.join()
+    await service.join()
 
 
 if __name__ == "__main__":

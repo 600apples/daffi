@@ -2,12 +2,12 @@
 Compare memory (RSS) and CPU for daffi ``threads`` vs ``evented``.
 
 Each model runs in a fresh interpreter. That interpreter locks the
-runtime and passes the same value into the Service, Router, and workers.
+runtime and passes the same value into every Service and Router.
 
 Scenarios
 ---------
 1. many_clients — N clients → Service (measure Service)
-2. router       — N clients → Router → worker (measure Router)
+2. router       — N clients → Router → Service (measure Router)
 
 Run::
 

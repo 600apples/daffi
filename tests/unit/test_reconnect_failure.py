@@ -25,11 +25,9 @@ from daffi.aio._rpc_proxy import AsyncClientConnection
 
 
 def _disconnected_client(cls, name: str):
-    client = cls(
-        app_name=name,
-        transport=TCPTransport("127.0.0.1", 1),
-        runtime=active_runtime(),
-    )
+    client = cls(client_name=name)
+    # What connect() does first.
+    client._configure(TCPTransport("127.0.0.1", 1), active_runtime(), None)
     client._disconnected = True
     client._connection_error = TransmissionFailure("peer gone")
     client._conn_num = None

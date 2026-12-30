@@ -1,7 +1,7 @@
 """
 aio/router/08_events — Router (async).
 
-Start first, then 2_worker.py, then 3_caller.py.
+Start first, then 2_service.py, then 3_caller.py.
 """
 
 import asyncio
@@ -10,8 +10,8 @@ from daffi import TCPTransport
 
 
 async def main():
-    router = AsyncRouter(transport=TCPTransport("0.0.0.0", 6008))
-    await router.start()
+    router = AsyncRouter()
+    await router.start(TCPTransport("0.0.0.0", 6008))
     print("Router running on 0.0.0.0:6008 — press Ctrl+C to stop.")
     await router.join()
 

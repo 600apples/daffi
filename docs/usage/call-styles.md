@@ -1,137 +1,115 @@
 # Communication patterns
 
-Daffi provides several communication patterns through the connection handle returned by `client.connect()`.
+`client.connect()` returns the connection that makes calls:
 
 ```python
-conn = client.connect()
+from daffi import Client, TCPTransport
+
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 6000))
 ```
 
-Each method returns a proxy that allows remote functions to be invoked through attribute access.
+Every call names the service first. The method is then called on what that returns:
+
+```python
+conn.rpc("users", timeout=5).get_user(1)
+#                 │          │              └ method and its arguments
+#                 │          └ options of the call
+#                 └ service
+```
+
+All call styles work the same with a stand-alone Service and through a Router.
 
 ---
 
-## RPC — `rpc()`
+## Call and wait — `rpc()`
 
-Execute a remote function and wait for its result.
-
-In a Router topology, calls are distributed across matching workers using round-robin selection.
+Call one running copy of a service and return the result.
 
 ```python
-result = conn.rpc(timeout=5).echo("hello")
-
-result = conn.rpc(
-    timeout=5,
-    serde=SerdeFormat.JSON,
-).add(1, 2)
+result = conn.rpc("calc", timeout=5).add(1, 2)
 ```
 
-To target a specific worker, use `receiver`:
-
-```python
-result = conn.rpc(
-    timeout=5,
-    receiver="worker-1",
-).process("task")
-```
-
-`receiver` is only relevant when connecting through a Router with multiple workers. In the Service topology there is always exactly one receiver — the Service itself.
+If several copies run behind a Router, they take turns (round-robin).
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `timeout` | `float \| None` | `None` | Seconds to wait. `None` waits forever. |
-| `receiver` | `str \| list[str] \| None` | `None` | Pin to a specific node, or rotate among the listed names. |
+| `timeout` | `float \| None` | `None` | Seconds to wait for the result. `None` waits forever. |
+| `serde` | `SerdeFormat` | `MSGPACK` | Serialization format. |
+
+Errors:
+
+| Exception | When |
+|---|---|
+| `CallTimeout` | No result within `timeout`. Also a `TimeoutError`. |
+| `RemoteCallError` | The method raised. The name and message of the original error are kept. |
+| `TransmissionFailure` | No connected process offers this service or method. |
+| `Disconnected` | The connection was lost. |
+
+They are in `daffi.exceptions`.
+
+---
+
+## Call without waiting — `rpc_nowait()`
+
+Like `rpc()`, but returns nothing and does not wait. Errors in the method are not reported to the caller.
+
+```python
+conn.rpc_nowait("audit").log_visit(1)
+```
+
+| Option | Type | Default | Description |
+|---|---|---|---|
 | `serde` | `SerdeFormat` | `MSGPACK` | Serialization format. |
 
 ---
 
-## Fire-and-forget — `rpc_nowait()`
+## Call every copy — `broadcast()`
 
-Invoke a remote function without waiting for its result.
+Call every running copy of one service and collect the results.
 
 ```python
-conn.rpc_nowait().notify("event happened")
+results = conn.broadcast("users", timeout=5).get_count()
+# → {"myhost-0x3f9a01c2": 3, "myhost-0x81c2d4e7": 5}
 ```
+
+- The keys are the generated ids of the copies.
+- If a copy fails, its value is the exception.
+- Other services are never called, even if they have a method of the same name.
+- With a stand-alone service the dict has one entry.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `receiver` | `str \| list[str] \| None` | `None` | Pin to a specific node. |
+| `timeout` | `float \| None` | `None` | Seconds to wait for each copy. |
 | `serde` | `SerdeFormat` | `MSGPACK` | Serialization format. |
 
 ---
 
-## Broadcast — `cast()`
-
-Execute a remote function on all matching workers and collect their results.
-
-The returned dictionary maps worker names to their respective results.
+## Call every copy without waiting — `broadcast_nowait()`
 
 ```python
-results = conn.cast(timeout=5).echo("ping")
-
-# Example:
-# {
-#     "worker-01": "ping",
-#     "worker-02": "ping",
-# }
-```
-
-Restrict the broadcast with `receiver`:
-
-```python
-results = conn.cast(
-    timeout=5,
-    receiver=["worker-A", "worker-C"],
-).process("payload")
-```
-
-When using `cast()` against a single Service, the dict has exactly one entry.
-
-| Option | Type | Default | Description |
-|---|---|---|---|
-| `timeout` | `float \| None` | `None` | Per-worker timeout. |
-| `receiver` | `str \| list[str] \| None` | `None` | Restrict to these worker names. `None` = all. |
-| `serde` | `SerdeFormat` | `MSGPACK` | Serialization format. |
-
----
-
-## Broadcast without waiting — `cast_nowait()`
-
-Broadcast a function call without collecting results.
-
-```python
-conn.cast_nowait().notify("broadcast event")
+conn.broadcast_nowait("users").clear_cache()
 ```
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `receiver` | `str \| list[str] \| None` | `None` | Restrict to these worker names. `None` = all. |
 | `serde` | `SerdeFormat` | `MSGPACK` | Serialization format. |
 
 ---
 
 ## Streaming — `stream()`
 
-Send data in chunks with backpressure.
-
-The sender waits for acknowledgement before sending the next chunk. The callback's return value is discarded; only the acknowledgement matters. Defaults to `SerdeFormat.OPAQUE`.
+Send an iterable chunk by chunk. The method is called once per chunk, and the next chunk is sent when the last one was handled, so a slow service slows the sender down.
 
 ```python
-@callback
-def process_stream(data: bytes) -> None:
+from daffi import Service
+
+files = Service("files")
+
+@files.callback
+def receive_chunk(data: bytes) -> None:
     ...
-
-
-# Split a large payload into fixed-size chunks (e.g. 64 KiB)
-payload = open("large.bin", "rb").read()
-chunks = [payload[i:i + 65536] for i in range(0, len(payload), 65536)]
-
-sender = conn.stream(serde=SerdeFormat.OPAQUE)
-
-for chunk in chunks:
-    sender.process_stream(chunk)
 ```
-
-Or pass an iterator / generator directly — `stream()` consumes it and sends each yielded value:
 
 ```python
 def chunk_source(path: str, size: int = 65536):
@@ -139,57 +117,54 @@ def chunk_source(path: str, size: int = 65536):
         while chunk := f.read(size):
             yield chunk
 
-
-conn.stream(serde=SerdeFormat.OPAQUE).process_stream(
-    chunk_source("large.bin"),
-)
+conn.stream("files").receive_chunk(chunk_source("large.bin"))
 ```
+
+All chunks of one stream go to the same copy of the service. The return values of the method are discarded.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `receiver` | `str \| None` | `None` | Pin to a specific worker. `None` picks one round-robin. |
-| `serde` | `SerdeFormat` | `OPAQUE` | Serialization format for each chunk. |
-| `timeout` | `float \| None` | `None` | Seconds to wait per chunk ack. |
+| `timeout` | `float \| None` | `None` | Seconds to wait for each chunk to be handled. |
+| `serde` | `SerdeFormat` | `OPAQUE` | Serialization format of each chunk. |
 
 ---
 
 ## Streaming without waiting — `stream_nowait()`
 
-Send streaming data without waiting for acknowledgements.
+Like `stream()`, but the chunks are sent without waiting for them to be handled.
 
 ```python
-conn.stream_nowait(serde=SerdeFormat.OPAQUE).process_stream(
-    chunk_source("large.bin"),
-)
+conn.stream_nowait("files").receive_chunk(chunk_source("large.bin"))
 ```
-
-!!! warning "No backpressure"
-    The service queues incoming chunks as fast as the network delivers them. If the producer outpaces the consumer, messages accumulate until OS-level TCP flow control stalls the sender.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `receiver` | `str \| None` | `None` | Pin to a specific worker. `None` picks one round-robin. |
-| `serde` | `SerdeFormat` | `OPAQUE` | Serialization format for each chunk. |
+| `serde` | `SerdeFormat` | `OPAQUE` | Serialization format of each chunk. |
 
 ---
 
-## Summary
+## Without repeating the name — `bind()`
 
-| Method | Target | Returns | Blocks? |
-|---|---|---|---|
-| `rpc()` | One worker (RR or pinned) | Single result | Yes |
-| `rpc_nowait()` | One worker (RR or pinned) | `None` | No |
-| `cast()` | All matching workers | `{name: result}` dict | Yes |
-| `cast_nowait()` | All matching workers | `None` | No |
-| `stream()` | One worker (RR or pinned) | `None` | Yes per chunk (backpressure) |
-| `stream_nowait()` | One worker (RR or pinned) | `None` | No (no backpressure) |
+`bind()` gives the same calls for one service. Name the service once, then leave it out of every call:
 
----
+```python
+from daffi import Client, TCPTransport
 
-## Examples
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 6000))
 
-| Example | Location |
-|---|---|
-| Basic rpc via router | `examples/router/01_rpc/` |
-| cast / cast_nowait | `examples/router/02_cast/` |
-| Generator streaming | `examples/service/10_stream/` |
+users = conn.bind("users")
+
+# Same as conn.rpc("users", timeout=5).get_user(1)
+user = users.rpc(timeout=5).get_user(1)
+print(user)
+
+# Same as conn.rpc_nowait("users").log_visit(1)
+users.rpc_nowait().log_visit(1)
+
+# Same as conn.broadcast("users", timeout=5).get_count()
+counts = users.broadcast(timeout=5).get_count()
+print(counts)
+
+client.stop()
+```

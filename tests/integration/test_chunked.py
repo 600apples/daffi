@@ -5,7 +5,7 @@ Motivation
 ----------
 When a payload is too large to fit comfortably in a single call — or when the
 application deliberately streams data in pieces — daffi's ``conn.stream()`` and
-``conn.stream_nowait()`` APIs send each piece as a separate OPAQUE message.
+``conn.stream_nowait(CHUNK_SERVICE)`` APIs send each piece as a separate OPAQUE message.
 These tests verify that:
 
   * No byte is dropped, duplicated, or reordered across multiple messages.
@@ -16,9 +16,9 @@ Transfer protocol used in these tests
 --------------------------------------
 1. Caller pickles a Python object → ``raw_bytes``
 2. ``raw_bytes`` is split into fixed-size chunks
-3. Each chunk is sent via ``conn.stream(serde=OPAQUE)`` (blocking, one ack per
-   chunk) or ``conn.stream_nowait(serde=OPAQUE)`` (fire-and-forget)
-4. After the last chunk, ``conn.rpc(serde=PICKLE).get_result()`` retrieves the
+3. Each chunk is sent via ``conn.stream(CHUNK_SERVICE, serde=OPAQUE)`` (blocking, one ack per
+   chunk) or ``conn.stream_nowait(CHUNK_SERVICE, serde=OPAQUE)`` (fire-and-forget)
+4. After the last chunk, ``conn.rpc(CHUNK_SERVICE, serde=PICKLE).get_result()`` retrieves the
    entire accumulated buffer from the service
 5. ``pickle.loads(result)`` recovers the object; ``assert obj == original``
 
@@ -26,13 +26,14 @@ FIFO guarantee for ``stream_nowait``
 -------------------------------------
 All stream_nowait chunks and the subsequent ``get_result()`` rpc travel on the
 same TCP connection in the same order they were sent.  TCP guarantees delivery
-order, and the service's task queue is FIFO, so ``get_result()`` is always
-processed after every preceding chunk — no sleep or polling needed.
+order, and a service with one worker (the default) runs its calls one after
+another in that order, so ``get_result()`` is always processed after every
+preceding chunk — no sleep or polling needed.
 
 Layouts tested
 --------------
 * Direct: Client  →  Service
-* Router: Client  →  Router  →  Worker
+* Router: Client  →  Router  →  Service
 """
 
 from __future__ import annotations
@@ -47,10 +48,11 @@ import pytest
 from .conftest import (
     HOST,
     TIMEOUT,
+    proc_router,
     quiet_kill,
     silence_subprocess,
     wait_for_port,
-    wait_for_members,
+    wait_for_services,
 )
 
 # ── tunables ──────────────────────────────────────────────────────────────────
@@ -61,6 +63,8 @@ CHUNK_SIZE = 64 * 1024  # 64 KiB
 
 # Size of the "large" pickled payload (list of ints before pickling).
 LARGE_LIST_LEN = 50_000
+
+CHUNK_SERVICE = "chunks"
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -83,15 +87,17 @@ def _round_trip(conn, obj, chunk_size: int = CHUNK_SIZE, *, nowait: bool = False
     chunks = list(_chunked(raw, chunk_size))
 
     if nowait:
-        conn.stream_nowait(serde=SerdeFormat.OPAQUE).receive_chunk(iter(chunks))
-    else:
-        conn.stream(timeout=TIMEOUT, serde=SerdeFormat.OPAQUE).receive_chunk(
+        conn.stream_nowait(CHUNK_SERVICE, serde=SerdeFormat.OPAQUE).receive_chunk(
             iter(chunks)
         )
+    else:
+        conn.stream(
+            CHUNK_SERVICE, timeout=TIMEOUT, serde=SerdeFormat.OPAQUE
+        ).receive_chunk(iter(chunks))
 
     # get_result() is queued AFTER all chunks on the same connection — FIFO
     # guarantees it is processed last even for stream_nowait.
-    assembled = conn.rpc(timeout=TIMEOUT).get_result()
+    assembled = conn.rpc(CHUNK_SERVICE, timeout=TIMEOUT).get_result()
     assert isinstance(assembled, bytes), "service must return bytes"
     assert (
         assembled == raw
@@ -102,77 +108,49 @@ def _round_trip(conn, obj, chunk_size: int = CHUNK_SIZE, *, nowait: bool = False
 # ── subprocess entry points ───────────────────────────────────────────────────
 
 
-def _proc_chunked_service(runtime: str, port: int, app_name: str = "chunk-svc") -> None:
-    """Service subprocess: accumulates OPAQUE chunks, returns on demand."""
-    silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+def _chunk_service():
+    """Service that accumulates OPAQUE chunks and returns them on demand."""
+    from daffi import Service
 
     _buf: bytearray = bytearray()
+    svc = Service(CHUNK_SERVICE)
 
-    @callback
+    @svc.callback
     def receive_chunk(data: bytes) -> None:
         """Append one raw chunk to the in-memory buffer."""
         _buf.extend(data)
 
-    @callback
+    @svc.callback
     def get_result() -> bytes:
         """Return the full assembled buffer; leave it intact for inspection."""
         return bytes(_buf)
 
-    @callback
+    @svc.callback
     def reset() -> None:
         """Clear the buffer so the service can accept a new transfer."""
         _buf.clear()
 
-    svc = Service(
-        app_name=app_name, transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    svc.start()
+    return svc
+
+
+def _proc_chunked_service(runtime: str, port: int) -> None:
+    """Stand-alone service subprocess."""
+    silence_subprocess(runtime)
+    from daffi import TCPTransport
+
+    svc = _chunk_service()
+    svc.start(TCPTransport(HOST, port), runtime=runtime)
     svc.join()
 
 
-def _proc_chunked_worker(
-    runtime: str, port: int, app_name: str = "chunk-worker"
-) -> None:
-    """Worker subprocess for router-topology tests."""
+def _proc_chunked_routed_service(runtime: str, port: int) -> None:
+    """Service subprocess for router-topology tests."""
     silence_subprocess(runtime)
-    import time as _time
-    from daffi import Client, callback, TCPTransport
+    from daffi import TCPTransport
 
-    _buf: bytearray = bytearray()
-
-    @callback
-    def receive_chunk(data: bytes) -> None:
-        _buf.extend(data)
-
-    @callback
-    def get_result() -> bytes:
-        return bytes(_buf)
-
-    @callback
-    def reset() -> None:
-        _buf.clear()
-
-    client = Client(
-        app_name=app_name, transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    client.connect()
-    try:
-        while True:
-            _time.sleep(1)
-    except (KeyboardInterrupt, SystemExit):
-        pass
-    finally:
-        client.stop()
-
-
-def _proc_router(runtime: str, port: int, app_name: str = "chunk-router") -> None:
-    silence_subprocess(runtime)
-    from daffi import Router, TCPTransport
-
-    r = Router(app_name=app_name, transport=TCPTransport(HOST, port), runtime=runtime)
-    r.start()
-    r.join()
+    svc = _chunk_service()
+    svc.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
+    svc.join()
 
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
@@ -198,9 +176,9 @@ def chunked_service(free_port):
 
 @pytest.fixture
 def chunked_router(free_port):
-    """Router-layout: Router + Worker subprocess with chunk callbacks."""
+    """Router-layout: Router + Service subprocess with chunk callbacks."""
     rproc = mp.Process(
-        target=_proc_router,
+        target=proc_router,
         args=(
             active_runtime(),
             free_port,
@@ -211,7 +189,7 @@ def chunked_router(free_port):
     wait_for_port(free_port)
 
     wproc = mp.Process(
-        target=_proc_chunked_worker,
+        target=_proc_chunked_routed_service,
         args=(
             active_runtime(),
             free_port,
@@ -219,19 +197,17 @@ def chunked_router(free_port):
         daemon=True,
     )
     wproc.start()
-    wait_for_members(free_port, {"chunk-worker"})
+    wait_for_services(free_port, CHUNK_SERVICE)
     yield free_port
     quiet_kill(wproc)
     quiet_kill(rproc)
 
 
-def _connect(port: int, name: str):
+def _connect(port: int):
     from daffi import Client, TCPTransport
 
-    client = Client(
-        app_name=name, transport=TCPTransport(HOST, port), runtime=active_runtime()
-    )
-    conn = client.connect()
+    client = Client()
+    conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
     return client, conn
 
 
@@ -246,7 +222,7 @@ class TestStreamBackpressure:
 
     def test_bytes_single_chunk(self, chunked_service):
         """A bytes object small enough to fit in one chunk is reassembled intact."""
-        client, conn = _connect(chunked_service, "cs-bytes-1")
+        client, conn = _connect(chunked_service)
         try:
             original = bytes(range(256)) * 4  # 1 KiB
             recovered = _round_trip(conn, original, chunk_size=CHUNK_SIZE)
@@ -256,7 +232,7 @@ class TestStreamBackpressure:
 
     def test_bytes_multi_chunk(self, chunked_service):
         """A bytes object split across multiple 64 KiB chunks is reassembled."""
-        client, conn = _connect(chunked_service, "cs-bytes-n")
+        client, conn = _connect(chunked_service)
         try:
             original = bytes(range(256)) * 1024  # 256 KiB → 4 chunks of 64 KiB
             recovered = _round_trip(conn, original, chunk_size=CHUNK_SIZE)
@@ -266,7 +242,7 @@ class TestStreamBackpressure:
 
     def test_large_list(self, chunked_service):
         """A large list of integers (pickled ~400 KiB) survives chunked transfer."""
-        client, conn = _connect(chunked_service, "cs-list")
+        client, conn = _connect(chunked_service)
         try:
             original = list(range(LARGE_LIST_LEN))
             recovered = _round_trip(conn, original, chunk_size=CHUNK_SIZE)
@@ -276,7 +252,7 @@ class TestStreamBackpressure:
 
     def test_nested_dict(self, chunked_service):
         """A richly nested dict with mixed types survives chunked transfer."""
-        client, conn = _connect(chunked_service, "cs-dict")
+        client, conn = _connect(chunked_service)
         try:
             original = {
                 "ints": list(range(5_000)),
@@ -293,7 +269,7 @@ class TestStreamBackpressure:
 
     def test_small_chunk_size_many_messages(self, chunked_service):
         """Splitting into many tiny chunks (512 B) still reassembles correctly."""
-        client, conn = _connect(chunked_service, "cs-tiny")
+        client, conn = _connect(chunked_service)
         try:
             original = list(range(10_000))
             recovered = _round_trip(conn, original, chunk_size=512)
@@ -303,7 +279,7 @@ class TestStreamBackpressure:
 
     def test_single_large_chunk(self, chunked_service):
         """Payload fits in one chunk of 1 MiB (tests single-message large transfer)."""
-        client, conn = _connect(chunked_service, "cs-1mib")
+        client, conn = _connect(chunked_service)
         try:
             original = bytes(range(256)) * 4096  # 1 MiB of cyclic bytes
             recovered = _round_trip(conn, original, chunk_size=1 << 20)
@@ -313,7 +289,7 @@ class TestStreamBackpressure:
 
     def test_payload_types_preserved(self, chunked_service):
         """Python types that survive pickle (tuple, set, bool, None) are preserved."""
-        client, conn = _connect(chunked_service, "cs-types")
+        client, conn = _connect(chunked_service)
         try:
             original = {
                 "tuple": (1, "two", 3.0),
@@ -332,7 +308,7 @@ class TestStreamBackpressure:
 
     def test_unicode_heavy_payload(self, chunked_service):
         """Multi-byte Unicode strings (CJK, emoji) survive the binary round-trip."""
-        client, conn = _connect(chunked_service, "cs-unicode")
+        client, conn = _connect(chunked_service)
         try:
             original = {
                 "cjk": "你好世界" * 500,
@@ -353,11 +329,13 @@ class TestStreamBackpressure:
             ("64k", CHUNK_SIZE),
             ("256k", 256 * 1024),
         ]:
-            client, conn = _connect(chunked_service, f"cs-vary-{cs_label}")
+            client, conn = _connect(chunked_service)
             try:
                 recovered = _round_trip(conn, original, chunk_size=chunk_size)
                 assert recovered == original, f"mismatch at chunk_size={chunk_size}"
-                conn.rpc(timeout=TIMEOUT).reset()  # clear buffer for next iteration
+                conn.rpc(
+                    CHUNK_SERVICE, timeout=TIMEOUT
+                ).reset()  # clear buffer for next iteration
             finally:
                 client.stop()
 
@@ -368,17 +346,17 @@ class TestStreamBackpressure:
 
 
 class TestStreamNowait:
-    """conn.stream_nowait() enqueues all chunks without waiting for acks.
+    """conn.stream_nowait(CHUNK_SERVICE) enqueues all chunks without waiting for acks.
 
     FIFO ordering guarantee: all stream_nowait messages and the subsequent
     ``get_result()`` RPC are sent on the same TCP connection.  Because TCP is
-    ordered and the service task queue is FIFO, ``get_result()`` is always
-    processed after every preceding chunk, regardless of service processing speed.
+    ordered and the single worker of the service takes its calls in that order,
+    ``get_result()`` is always processed after every preceding chunk, regardless of service processing speed.
     """
 
     def test_basic_fifo_ordering(self, chunked_service):
         """Chunks sent fire-and-forget arrive in send order; result is correct."""
-        client, conn = _connect(chunked_service, "cnw-basic")
+        client, conn = _connect(chunked_service)
         try:
             original = list(range(LARGE_LIST_LEN))
             recovered = _round_trip(conn, original, chunk_size=CHUNK_SIZE, nowait=True)
@@ -388,7 +366,7 @@ class TestStreamNowait:
 
     def test_many_small_chunks_ordering(self, chunked_service):
         """Hundreds of tiny chunks sent nowait still arrive in order."""
-        client, conn = _connect(chunked_service, "cnw-tiny")
+        client, conn = _connect(chunked_service)
         try:
             # 512-byte chunks from a 100 KiB payload → ~200 messages
             original = bytes(range(256)) * 400
@@ -399,7 +377,7 @@ class TestStreamNowait:
 
     def test_nowait_bytes_integrity(self, chunked_service):
         """Raw bytes (non-ASCII) transferred nowait arrive byte-perfect."""
-        client, conn = _connect(chunked_service, "cnw-bytes")
+        client, conn = _connect(chunked_service)
         try:
             original = bytes(range(256)) * 256  # 64 KiB of every byte value
             recovered = _round_trip(conn, original, chunk_size=8 * 1024, nowait=True)
@@ -409,7 +387,7 @@ class TestStreamNowait:
 
     def test_nowait_complex_object(self, chunked_service):
         """A complex nested dict transferred nowait is fully recovered."""
-        client, conn = _connect(chunked_service, "cnw-dict")
+        client, conn = _connect(chunked_service)
         try:
             original = {
                 "data": list(range(10_000)),
@@ -428,11 +406,11 @@ class TestStreamNowait:
 
 
 class TestStreamViaRouter:
-    """Same data-integrity checks through the Router → Worker hop."""
+    """Same data-integrity checks through the Router → Service hop."""
 
     def test_bytes_multi_chunk_via_router(self, chunked_router):
         """Multi-chunk bytes transfer via Router reassembles correctly."""
-        client, conn = _connect(chunked_router, "cr-bytes")
+        client, conn = _connect(chunked_router)
         try:
             original = bytes(range(256)) * 1024  # 256 KiB
             recovered = _round_trip(conn, original, chunk_size=CHUNK_SIZE)
@@ -442,7 +420,7 @@ class TestStreamViaRouter:
 
     def test_large_list_via_router(self, chunked_router):
         """Large list transferred in chunks via Router round-trips intact."""
-        client, conn = _connect(chunked_router, "cr-list")
+        client, conn = _connect(chunked_router)
         try:
             original = list(range(LARGE_LIST_LEN))
             recovered = _round_trip(conn, original, chunk_size=CHUNK_SIZE)
@@ -452,7 +430,7 @@ class TestStreamViaRouter:
 
     def test_stream_nowait_via_router(self, chunked_router):
         """stream_nowait chunks sent via Router arrive in order."""
-        client, conn = _connect(chunked_router, "cr-nowait")
+        client, conn = _connect(chunked_router)
         try:
             original = list(range(LARGE_LIST_LEN))
             recovered = _round_trip(conn, original, chunk_size=CHUNK_SIZE, nowait=True)
@@ -471,7 +449,7 @@ class TestEdgeCases:
 
     def test_empty_object(self, chunked_service):
         """Pickling an empty list produces a tiny payload; the round-trip works."""
-        client, conn = _connect(chunked_service, "ce-empty")
+        client, conn = _connect(chunked_service)
         try:
             original = []
             recovered = _round_trip(conn, original, chunk_size=CHUNK_SIZE)
@@ -481,7 +459,7 @@ class TestEdgeCases:
 
     def test_single_byte_payload(self, chunked_service):
         """A one-byte payload (pickled int) travels intact."""
-        client, conn = _connect(chunked_service, "ce-1byte")
+        client, conn = _connect(chunked_service)
         try:
             original = 0
             recovered = _round_trip(conn, original, chunk_size=CHUNK_SIZE)
@@ -491,7 +469,7 @@ class TestEdgeCases:
 
     def test_chunk_size_equals_payload_size(self, chunked_service):
         """When chunk_size == len(raw), exactly one chunk is sent."""
-        client, conn = _connect(chunked_service, "ce-exact")
+        client, conn = _connect(chunked_service)
         try:
             original = list(range(1_000))
             raw = pickle.dumps(original)
@@ -503,7 +481,7 @@ class TestEdgeCases:
 
     def test_chunk_size_off_by_one(self, chunked_service):
         """chunk_size = payload_size - 1 forces a two-chunk transfer."""
-        client, conn = _connect(chunked_service, "ce-obo")
+        client, conn = _connect(chunked_service)
         try:
             original = list(range(1_000))
             raw = pickle.dumps(original)
@@ -516,11 +494,11 @@ class TestEdgeCases:
     def test_multi_object_sequential_transfers(self, chunked_service):
         """Two independent transfers on the same connection, with reset between them,
         both round-trip correctly — verifying reset() clears state fully."""
-        client, conn = _connect(chunked_service, "ce-seq")
+        client, conn = _connect(chunked_service)
         try:
             for i, original in enumerate([list(range(5_000)), {"x": bytes(256)}]):
                 recovered = _round_trip(conn, original, chunk_size=CHUNK_SIZE)
                 assert recovered == original, f"transfer {i} corrupted"
-                conn.rpc(timeout=TIMEOUT).reset()
+                conn.rpc(CHUNK_SERVICE, timeout=TIMEOUT).reset()
         finally:
             client.stop()

@@ -14,100 +14,65 @@ import pickle
 
 import pytest
 
+from daffi import SerdeFormat, TCPTransport
+from daffi.aio import AsyncClient, AsyncService
+
 from .conftest import (
     HOST,
+    SERVICE,
     TIMEOUT,
+    proc_router,
     quiet_kill,
     silence_subprocess,
     wait_for_port,
-    wait_for_members,
+    wait_for_services,
 )
 
 CHUNK_SIZE = 64 * 1024
 LARGE_N = 200_000
 
 
-# ── subprocess: service with chunked-assembly callbacks ───────────────────────
+# ── subprocess: service with chunked-assembly methods ─────────────────────────
+
+
+def _chunk_service() -> AsyncService:
+    service = AsyncService(SERVICE)
+    _buf: list[bytes] = []
+
+    @service.callback
+    async def receive_chunk(chunk: bytes) -> None:
+        _buf.append(chunk)
+
+    @service.callback
+    async def get_result() -> bytes:
+        data = b"".join(_buf)
+        _buf.clear()
+        return data
+
+    return service
 
 
 def _proc_service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, SerdeFormat, TCPTransport
-        from daffi.aio import AsyncService
-
-        _buf: list[bytes] = []
-
-        @callback
-        async def receive_chunk(chunk: bytes) -> None:
-            _buf.append(chunk)
-
-        @callback
-        async def get_result() -> bytes:
-            data = b"".join(_buf)
-            _buf.clear()
-            return data
-
-        svc = AsyncService(
-            app_name="chunk-aio-svc",
-            workers=1,
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-            serdes=SerdeFormat.ALL,
-        )
-        await svc.start()
-        await svc.join()
+        service = _chunk_service()
+        # One worker: the chunks are appended in the order they arrive.
+        await service.start(TCPTransport(HOST, port), workers=1, runtime=runtime)
+        await service.join()
 
     asyncio.run(_main())
 
 
-def _proc_router(runtime: str, port: int) -> None:
+def _proc_routed_service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
 
     async def _main():
-        from daffi.aio import AsyncRouter
-        from daffi import TCPTransport
-
-        r = AsyncRouter(
-            app_name="chunk-aio-router",
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
+        service = _chunk_service()
+        await service.connect_to_router(
+            TCPTransport(HOST, port), workers=1, runtime=runtime
         )
-        await r.start()
-        await r.join()
-
-    asyncio.run(_main())
-
-
-def _proc_worker(runtime: str, port: int) -> None:
-    silence_subprocess(runtime)
-
-    async def _main():
-        from daffi import callback, SerdeFormat, TCPTransport
-        from daffi.aio import AsyncClient
-
-        _buf: list[bytes] = []
-
-        @callback
-        async def receive_chunk(chunk: bytes) -> None:
-            _buf.append(chunk)
-
-        @callback
-        async def get_result() -> bytes:
-            data = b"".join(_buf)
-            _buf.clear()
-            return data
-
-        client = AsyncClient(
-            app_name="chunk-aio-worker",
-            workers=1,
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-            serdes=SerdeFormat.ALL,
-        )
-        await client.connect()
-        await client.join()
+        await service.join()
 
     asyncio.run(_main())
 
@@ -127,15 +92,15 @@ def direct_svc(free_port):
     )
     proc.start()
     wait_for_port(free_port)
-    wait_for_members(free_port, {"chunk-aio-svc"})
+    wait_for_services(free_port, SERVICE)
     yield free_port
     quiet_kill(proc)
 
 
 @pytest.fixture
-def router_worker(free_port):
+def router_service(free_port):
     rproc = mp.Process(
-        target=_proc_router,
+        target=proc_router,
         args=(
             active_runtime(),
             free_port,
@@ -146,7 +111,7 @@ def router_worker(free_port):
     wait_for_port(free_port)
 
     wproc = mp.Process(
-        target=_proc_worker,
+        target=_proc_routed_service,
         args=(
             active_runtime(),
             free_port,
@@ -154,7 +119,7 @@ def router_worker(free_port):
         daemon=True,
     )
     wproc.start()
-    wait_for_members(free_port, {"chunk-aio-worker"})
+    wait_for_services(free_port, SERVICE)
     yield free_port
     quiet_kill(wproc)
     quiet_kill(rproc)
@@ -166,8 +131,6 @@ def router_worker(free_port):
 async def _transfer(conn, payload_obj: object, nowait: bool = False) -> object:
     """Pickle *payload_obj*, split into CHUNK_SIZE chunks, stream to service,
     retrieve assembled bytes and unpickle."""
-    from daffi import SerdeFormat, TCPTransport
-
     raw = pickle.dumps(payload_obj)
     chunks = [raw[i : i + CHUNK_SIZE] for i in range(0, len(raw), CHUNK_SIZE)]
 
@@ -175,12 +138,14 @@ async def _transfer(conn, payload_obj: object, nowait: bool = False) -> object:
         if nowait:
             # stream_nowait().__call__ is async too — await sends the chunk
             # without waiting for a remote acknowledgement.
-            await conn.stream_nowait(serde=SerdeFormat.OPAQUE).receive_chunk(chunk)
+            await conn.stream_nowait(SERVICE, serde=SerdeFormat.OPAQUE).receive_chunk(
+                chunk
+            )
         else:
-            await conn.stream(serde=SerdeFormat.OPAQUE).receive_chunk(chunk)
+            await conn.stream(SERVICE, serde=SerdeFormat.OPAQUE).receive_chunk(chunk)
 
     assembled: bytes = await conn.rpc(
-        timeout=TIMEOUT, serde=SerdeFormat.PICKLE
+        SERVICE, timeout=TIMEOUT, serde=SerdeFormat.PICKLE
     ).get_result()
     return pickle.loads(assembled)
 
@@ -192,15 +157,10 @@ async def _transfer(conn, payload_obj: object, nowait: bool = False) -> object:
 class TestChunkedDirectAsync:
 
     async def test_small_list(self, direct_svc):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="chk-sml",
-            transport=TCPTransport(HOST, direct_svc),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, direct_svc), runtime=active_runtime()
         )
-        conn = await client.connect()
         payload = list(range(1_000))
         try:
             assert await _transfer(conn, payload) == payload
@@ -208,15 +168,10 @@ class TestChunkedDirectAsync:
             await client.stop()
 
     async def test_large_list(self, direct_svc):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="chk-lrg",
-            transport=TCPTransport(HOST, direct_svc),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, direct_svc), runtime=active_runtime()
         )
-        conn = await client.connect()
         payload = list(range(LARGE_N))
         try:
             assert await _transfer(conn, payload) == payload
@@ -224,15 +179,10 @@ class TestChunkedDirectAsync:
             await client.stop()
 
     async def test_string(self, direct_svc):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="chk-str",
-            transport=TCPTransport(HOST, direct_svc),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, direct_svc), runtime=active_runtime()
         )
-        conn = await client.connect()
         payload = "x" * (CHUNK_SIZE * 3)
         try:
             assert await _transfer(conn, payload) == payload
@@ -241,15 +191,10 @@ class TestChunkedDirectAsync:
 
     async def test_nowait_chunks(self, direct_svc):
         """stream_nowait() chunks followed by rpc() get_result() arrive in order."""
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="chk-nw",
-            transport=TCPTransport(HOST, direct_svc),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, direct_svc), runtime=active_runtime()
         )
-        conn = await client.connect()
         payload = list(range(10_000))
         try:
             result = await _transfer(conn, payload, nowait=True)
@@ -261,32 +206,22 @@ class TestChunkedDirectAsync:
 @pytest.mark.asyncio
 class TestChunkedRouterAsync:
 
-    async def test_large_list_via_router(self, router_worker):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="chk-rtr",
-            transport=TCPTransport(HOST, router_worker),
-            runtime=active_runtime(),
+    async def test_large_list_via_router(self, router_service):
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, router_service), runtime=active_runtime()
         )
-        conn = await client.connect()
         payload = list(range(LARGE_N))
         try:
             assert await _transfer(conn, payload) == payload
         finally:
             await client.stop()
 
-    async def test_nowait_via_router(self, router_worker):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="chk-rtr-nw",
-            transport=TCPTransport(HOST, router_worker),
-            runtime=active_runtime(),
+    async def test_nowait_via_router(self, router_service):
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, router_service), runtime=active_runtime()
         )
-        conn = await client.connect()
         payload = {"key": list(range(5_000))}
         try:
             result = await _transfer(conn, payload, nowait=True)

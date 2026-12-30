@@ -8,9 +8,9 @@ Key differences from the sync conftest
 ---------------------------------------
 * Subprocess targets call ``asyncio.run(_main())`` so each child has its own
   event loop.
-* ``wait_for_members`` is both a sync helper (used during fixture setup, before
-  asyncio.run is in play on the test-process side) and an async helper
-  (``await_for_members``) for use inside ``async def`` test bodies.
+* ``wait_for_services`` and ``wait_for_copies`` use a sync client: they run
+  during fixture setup.  ``async_wait_for_services`` is for ``async def`` test
+  bodies.
 * pytest-asyncio is used for async tests.  ``asyncio_mode = "auto"`` is
   configured in ``pytest.ini`` / ``pyproject.toml``; individual test files
   can also mark classes with ``@pytest.mark.asyncio``.
@@ -34,6 +34,9 @@ mp.set_start_method("spawn", force=True)
 HOST = "127.0.0.1"
 TIMEOUT = 30
 
+# What the service of the fixtures below is called: ``conn.rpc(SERVICE).echo(1)``.
+SERVICE = "integ"
+
 
 # ── low-level helpers ─────────────────────────────────────────────────────────
 
@@ -56,52 +59,56 @@ def wait_for_port(
     raise TimeoutError(f"Port {HOST}:{port} did not open within {timeout}s")
 
 
-def wait_for_members(
-    port: int,
-    expected: set[str],
-    *,
-    timeout: float = 15.0,
-    probe_name: str = "_aio-probe",
-) -> None:
-    """Sync helper: open a throw-away *sync* Client, wait until all *expected*
-    members are registered, then disconnect.
-
-    Used in fixture setup code that runs before any asyncio event loop is
-    active on the test-process side.
-    """
+def wait_for_services(port: int, *services: str, timeout: float = 15.0) -> None:
+    """Block until every named service is offered on *port*, seen by a
+    throw-away client."""
     from daffi import Client, TCPTransport
 
-    client = Client(
-        app_name=probe_name,
-        transport=TCPTransport(HOST, port),
-        runtime=active_runtime(),
-    )
-    conn = client.connect()
+    client = Client()
+    conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
     try:
-        conn.wait_for_members(*expected, timeout=timeout)
+        conn.wait_for_services(*services, timeout=timeout)
     finally:
         client.stop()
 
 
-async def async_wait_for_members(
-    port: int,
-    expected: set[str],
-    *,
-    timeout: float = 15.0,
-    probe_name: str = "_aio-aprobe",
+def wait_for_copies(
+    port: int, service_name: str, count: int, *, timeout: float = 15.0
 ) -> None:
-    """Async helper: open a throw-away AsyncClient inside an async test body."""
-    from daffi.aio import AsyncClient
-    from daffi import TCPTransport
+    """Block until *count* nodes on *port* offer *service_name*."""
+    from daffi import Client, TCPTransport
+    from daffi._bindings import get_available_members, invalidate_members
 
-    client = AsyncClient(
-        app_name=probe_name,
-        transport=TCPTransport(HOST, port),
-        runtime=active_runtime(),
-    )
-    conn = await client.connect()
+    client = Client()
+    client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+    deadline = time.monotonic() + timeout
     try:
-        await conn.wait_for_members(*expected, timeout=timeout)
+        while True:
+            invalidate_members(client._conn_num)
+            found = sum(
+                any(m.rpartition(".")[0] == service_name for m in node["methods"] or ())
+                for node in get_available_members(client._conn_num)
+            )
+            if found >= count:
+                return
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{found} of {count} copies of {service_name!r}")
+            time.sleep(0.05)
+    finally:
+        client.stop()
+
+
+async def async_wait_for_services(
+    port: int, *services: str, timeout: float = 15.0
+) -> None:
+    """:func:`wait_for_services` inside an async test body."""
+    from daffi import TCPTransport
+    from daffi.aio import AsyncClient
+
+    client = AsyncClient()
+    conn = await client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+    try:
+        await conn.wait_for_services(*services, timeout=timeout)
     finally:
         await client.stop()
 
@@ -119,11 +126,6 @@ def silence_subprocess(runtime: str) -> None:
     from daffi import dfcore
 
     dfcore.setRuntime(runtime)
-
-    from daffi.registry._executor_registry import EXECUTOR_REGISTRY
-
-    EXECUTOR_REGISTRY.subscribers.clear()
-    EXECUTOR_REGISTRY.registry.clear()
 
 
 def quiet_kill(proc: mp.Process, timeout: float = 5.0) -> None:
@@ -145,79 +147,67 @@ def quiet_kill(proc: mp.Process, timeout: float = 5.0) -> None:
 # ── common subprocess entry points ────────────────────────────────────────────
 
 
+def _echo_service(service_name: str):
+    from daffi.aio import AsyncService
+
+    service = AsyncService(service_name)
+
+    @service.callback
+    async def echo(payload):
+        return payload
+
+    @service.callback
+    async def add(a: int, b: int) -> int:
+        return a + b
+
+    return service
+
+
 def proc_service(
-    runtime: str, port: int, app_name: str = "integ-aio-service", workers: int = 4
+    runtime: str, port: int, service_name: str = SERVICE, workers: int = 4
 ) -> None:
-    """AsyncService subprocess: registers async echo + add callbacks, then joins."""
+    """Stand-alone async service with ``echo`` and ``add``."""
     silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, SerdeFormat, TCPTransport
-        from daffi.aio import AsyncService
-
-        @callback
-        async def echo(payload):
-            return payload
-
-        @callback
-        async def add(a: int, b: int) -> int:
-            return a + b
-
-        svc = AsyncService(
-            app_name=app_name,
-            workers=workers,
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-            serdes=SerdeFormat.ALL,
-        )
-        await svc.start()
-        await svc.join()
-
-    asyncio.run(_main())
-
-
-def proc_router(runtime: str, port: int, app_name: str = "integ-aio-router") -> None:
-    """AsyncRouter subprocess: pure message broker."""
-    silence_subprocess(runtime)
-
-    async def _main():
-        from daffi.aio import AsyncRouter
         from daffi import TCPTransport
 
-        r = AsyncRouter(
-            app_name=app_name, transport=TCPTransport(HOST, port), runtime=runtime
-        )
-        await r.start()
-        await r.join()
+        service = _echo_service(service_name)
+        await service.start(TCPTransport(HOST, port), workers=workers, runtime=runtime)
+        await service.join()
 
     asyncio.run(_main())
 
 
-def proc_worker(runtime: str, port: int, app_name: str, workers: int = 4) -> None:
-    """AsyncClient+callback worker subprocess: registers echo + add, keeps running."""
+def proc_router(runtime: str, port: int) -> None:
+    """Async router: passes calls on, offers nothing."""
     silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, SerdeFormat, TCPTransport
-        from daffi.aio import AsyncClient
+        from daffi import TCPTransport
+        from daffi.aio import AsyncRouter
 
-        @callback
-        async def echo(payload):
-            return payload
+        router = AsyncRouter()
+        await router.start(TCPTransport(HOST, port), runtime=runtime)
+        await router.join()
 
-        @callback
-        async def add(a: int, b: int) -> int:
-            return a + b
+    asyncio.run(_main())
 
-        client = AsyncClient(
-            app_name=app_name,
-            workers=workers,
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-            serdes=SerdeFormat.ALL,
+
+def proc_routed_service(
+    runtime: str, port: int, service_name: str = SERVICE, workers: int = 4
+) -> None:
+    """Async service with ``echo`` and ``add``, connected to the router on *port*."""
+    silence_subprocess(runtime)
+
+    async def _main():
+        from daffi import TCPTransport
+
+        service = _echo_service(service_name)
+        await service.connect_to_router(
+            TCPTransport(HOST, port), workers=workers, runtime=runtime
         )
-        await client.connect()
-        await client.join()
+        await service.join()
 
     asyncio.run(_main())
 
@@ -246,14 +236,14 @@ def direct_service(free_port):
     )
     proc.start()
     wait_for_port(free_port, proc=proc)
-    wait_for_members(free_port, {"integ-aio-service"})
+    wait_for_services(free_port, SERVICE)
     yield free_port
     quiet_kill(proc)
 
 
 @pytest.fixture
-def router_with_worker(free_port):
-    """Start AsyncRouter + one AsyncWorker subprocess; yield the router port."""
+def router_with_service(free_port):
+    """Start AsyncRouter + one AsyncService subprocess; yield the router port."""
     rproc = mp.Process(
         target=proc_router,
         args=(
@@ -266,12 +256,12 @@ def router_with_worker(free_port):
     wait_for_port(free_port, proc=rproc)
 
     wproc = mp.Process(
-        target=proc_worker,
-        args=(active_runtime(), free_port, "integ-aio-worker"),
+        target=proc_routed_service,
+        args=(active_runtime(), free_port),
         daemon=True,
     )
     wproc.start()
-    wait_for_members(free_port, {"integ-aio-worker"})
+    wait_for_services(free_port, SERVICE)
     yield free_port
     quiet_kill(wproc)
     quiet_kill(rproc)

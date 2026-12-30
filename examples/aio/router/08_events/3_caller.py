@@ -5,7 +5,7 @@ Registers an async event handler to observe membership changes.
 The Router delivers "connected"/"disconnected" events whenever any node
 joins or leaves.
 
-Run 1_router.py and 2_worker.py first.
+Run 1_router.py and 2_service.py first.
 """
 
 import asyncio
@@ -14,18 +14,19 @@ from daffi import TCPTransport
 
 
 async def main():
-    async def on_event(event: dict) -> None:
-        name = event["member"]
-        status = event["type"]
-        print(f"[caller] event: {name!r} → {status}")
+    caller = AsyncClient(client_name="event-caller")
 
-    caller = AsyncClient(
-        app_name="event-caller", transport=TCPTransport("0.0.0.0", 6008)
-    )
-    caller.add_event_handler(on_event)
-    conn = await caller.connect()
+    @caller.on_member_added
+    async def joined(name: str) -> None:
+        print(f"[caller] {name!r} connected")
 
-    result = await conn.rpc(timeout=5).ping("hello from caller")
+    @caller.on_member_removed
+    async def left(name: str) -> None:
+        print(f"[caller] {name!r} disconnected")
+
+    conn = await caller.connect(TCPTransport("127.0.0.1", 6008))
+
+    result = await conn.rpc("health", timeout=5).ping("hello from caller")
     print(f"rpc ping result: {result!r}")
 
     await asyncio.sleep(0.3)

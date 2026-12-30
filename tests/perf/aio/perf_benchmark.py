@@ -7,7 +7,7 @@ two results can be compared side-by-side.
 Layouts
 -------
 1. Direct     — AsyncClient → AsyncService  (one TCP hop, no broker)
-2. Via Router — AsyncClient → AsyncRouter → Async-Worker  (two hops)
+2. Via Router — AsyncClient → AsyncRouter → AsyncService  (two hops)
 
 Serde formats tested
 --------------------
@@ -23,7 +23,7 @@ record) so the two results are directly comparable.
 
 Key differences vs. the sync version
 --------------------------------------
-* Subprocess servers/workers are started with ``asyncio.run()``.
+* Subprocess services and routers are started with ``asyncio.run()``.
 * Measurement loop uses ``await`` — each call is a cooperative yield;
   the event loop stays idle between the send and the response signal.
 * No OS threads are used anywhere in the measurement process.
@@ -65,6 +65,7 @@ N = 100_000  # measured calls per (layout × serde) combination
 WARMUP = 20
 TIMEOUT = 30
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 
 # ── serde format list ─────────────────────────────────────────────────────────
 
@@ -153,17 +154,16 @@ def _proc_service(runtime: str, host: str, port: int) -> None:
     _silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, TCPTransport
+        from daffi import TCPTransport
         from daffi.aio import AsyncService
 
-        @callback
+        svc = AsyncService(SERVICE)
+
+        @svc.callback
         async def echo(payload):
             return payload
 
-        svc = AsyncService(
-            app_name="perf-svc-aio", transport=TCPTransport(host, port), runtime=runtime
-        )
-        await svc.start()
+        await svc.start(TCPTransport(host, port), runtime=runtime)
         await svc.join()
 
     asyncio.run(_main())
@@ -176,40 +176,33 @@ def _proc_router(runtime: str, host: str, port: int) -> None:
         from daffi.aio import AsyncRouter
         from daffi import TCPTransport
 
-        router = AsyncRouter(
-            app_name="perf-router-aio",
-            transport=TCPTransport(host, port),
-            runtime=runtime,
-        )
-        await router.start()
+        router = AsyncRouter()
+        await router.start(TCPTransport(host, port), runtime=runtime)
         await router.join()
 
     asyncio.run(_main())
 
 
-def _proc_worker(runtime: str, host: str, port: int) -> None:
+def _proc_routed_service(runtime: str, host: str, port: int) -> None:
     _silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncClient
+        from daffi import TCPTransport
+        from daffi.aio import AsyncService
 
-        @callback
+        service = AsyncService(SERVICE)
+
+        @service.callback
         async def echo(payload):
             return payload
 
-        client = AsyncClient(
-            app_name="perf-worker-aio",
-            transport=TCPTransport(host, port),
-            runtime=runtime,
-        )
-        await client.connect()
+        await service.connect_to_router(TCPTransport(host, port), runtime=runtime)
         try:
-            await client.join()
+            await service.join()
         except (KeyboardInterrupt, SystemExit):
             pass
         finally:
-            await client.stop()
+            await service.stop()
 
     asyncio.run(_main())
 
@@ -234,13 +227,9 @@ async def bench_direct(serde: int, data: dict, label: str) -> list[float]:
         _wait_for_port(port)
         await asyncio.sleep(0.15)
 
-        client = AsyncClient(
-            app_name="perf-direct-aio",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = await client.connect()
-        c = conn.rpc(timeout=TIMEOUT, serde=serde)
+        client = AsyncClient()
+        conn = await client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+        c = conn.rpc(SERVICE, timeout=TIMEOUT, serde=serde)
 
         print(f"    [direct/{label}] warming up ({WARMUP} calls)…", end="", flush=True)
         for _ in range(WARMUP):
@@ -263,7 +252,7 @@ async def bench_direct(serde: int, data: dict, label: str) -> list[float]:
 
 
 async def bench_via_router(serde: int, data: dict, label: str) -> list[float]:
-    """Via Router: AsyncClient → AsyncRouter → Async-Worker, two hops."""
+    """Via Router: AsyncClient → AsyncRouter → AsyncService, two hops."""
     from daffi.aio import AsyncClient
     from daffi import TCPTransport
     from daffi._serialization import SerdeFormat
@@ -274,23 +263,23 @@ async def bench_via_router(serde: int, data: dict, label: str) -> list[float]:
     router_proc = mp.Process(
         target=_proc_router, args=(active_runtime(), HOST, router_port), daemon=True
     )
-    worker_proc = mp.Process(
-        target=_proc_worker, args=(active_runtime(), HOST, router_port), daemon=True
+    service_proc = mp.Process(
+        target=_proc_routed_service,
+        args=(active_runtime(), HOST, router_port),
+        daemon=True,
     )
 
     router_proc.start()
     try:
         _wait_for_port(router_port)
-        worker_proc.start()
-        await asyncio.sleep(0.4)
+        service_proc.start()
 
-        client = AsyncClient(
-            app_name="perf-router-caller-aio",
-            transport=TCPTransport(HOST, router_port),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, router_port), runtime=active_runtime()
         )
-        conn = await client.connect()
-        c = conn.rpc(timeout=TIMEOUT, serde=serde)
+        await conn.wait_for_services(SERVICE, timeout=30)
+        c = conn.rpc(SERVICE, timeout=TIMEOUT, serde=serde)
 
         print(f"    [router/{label}] warming up ({WARMUP} calls)…", end="", flush=True)
         for _ in range(WARMUP):
@@ -308,8 +297,8 @@ async def bench_via_router(serde: int, data: dict, label: str) -> list[float]:
         await client.stop()
         return latencies
     finally:
-        _quiet_teardown(worker_proc.terminate)
-        worker_proc.join(timeout=5)
+        _quiet_teardown(service_proc.terminate)
+        service_proc.join(timeout=5)
         _quiet_teardown(router_proc.terminate)
         router_proc.join(timeout=5)
 
@@ -337,7 +326,7 @@ async def _async_main() -> None:
         direct_lat = await bench_direct(serde, data, label)
         _report(f"Direct/{label}", direct_lat)
 
-        print(f"  Layout 2: Via Router (AsyncClient → AsyncRouter → AsyncWorker)")
+        print(f"  Layout 2: Via Router (AsyncClient → AsyncRouter → AsyncService)")
         router_lat = await bench_via_router(serde, data, label)
         _report(f"Router/{label}", router_lat)
 

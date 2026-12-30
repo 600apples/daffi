@@ -4,7 +4,7 @@ daffi performance benchmark — sequential rpc() calls, multiple serde formats.
 Layouts
 -------
 1. Direct     — Client → Service  (one TCP hop, no broker)
-2. Via Router — Client → Router → Worker  (two hops, message forwarded)
+2. Via Router — Client → Router → Service  (two hops, message forwarded)
 
 Serde formats tested
 --------------------
@@ -18,7 +18,7 @@ Payload
 -------
 A shared ``data.json`` file (next to this script) carries a realistic nested
 order record (~1.5 KB).  The same Python dict (or its JSON string for OPAQUE)
-is echoed by the remote callback and discarded — only latency is measured.
+is echoed by the remote method and discarded — only latency is measured.
 
 Run::
 
@@ -53,6 +53,7 @@ N = 100_000  # measured calls per (layout × serde) combination
 WARMUP = 20  # throwaway calls before measurement
 TIMEOUT = 30  # per-call RPC timeout (seconds)
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 
 # ── serde format list ─────────────────────────────────────────────────────────
 # Imported lazily in main() so subprocesses that don't need them stay clean.
@@ -145,16 +146,15 @@ def _report(label: str, latencies_ms: list[float]) -> None:
 
 def _proc_service(runtime: str, host: str, port: int) -> None:
     _silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):  # noqa: F811
         return payload
 
-    svc = Service(
-        app_name="perf-service", transport=TCPTransport(host, port), runtime=runtime
-    )
-    svc.start()
+    svc.start(TCPTransport(host, port), runtime=runtime)
     svc.join()
 
 
@@ -162,32 +162,29 @@ def _proc_router(runtime: str, host: str, port: int) -> None:
     _silence_subprocess(runtime)
     from daffi import Router, TCPTransport
 
-    router = Router(
-        app_name="perf-router", transport=TCPTransport(host, port), runtime=runtime
-    )
-    router.start()
+    router = Router()
+    router.start(TCPTransport(host, port), runtime=runtime)
     router.join()
 
 
-def _proc_worker(runtime: str, host: str, port: int) -> None:
+def _proc_routed_service(runtime: str, host: str, port: int) -> None:
     _silence_subprocess(runtime)
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(payload):  # noqa: F811
         return payload
 
-    client = Client(
-        app_name="perf-worker", transport=TCPTransport(host, port), runtime=runtime
-    )
-    client.connect()
+    service.connect_to_router(TCPTransport(host, port), runtime=runtime)
     try:
         while True:
             time.sleep(1)
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        client.stop()
+        service.stop()
 
 
 # ── benchmark functions ───────────────────────────────────────────────────────
@@ -211,13 +208,9 @@ def bench_direct(serde: int, data: dict, label: str) -> list[float]:
         _wait_for_port(port)
         time.sleep(0.15)
 
-        client = Client(
-            app_name="perf-direct",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
-        c = conn.rpc(timeout=TIMEOUT, serde=serde)
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+        c = conn.rpc(SERVICE, timeout=TIMEOUT, serde=serde)
 
         print(f"    [direct/{label}] warming up ({WARMUP} calls)…", end="", flush=True)
         for _ in range(WARMUP):
@@ -240,7 +233,7 @@ def bench_direct(serde: int, data: dict, label: str) -> list[float]:
 
 
 def bench_via_router(serde: int, data: dict, label: str) -> list[float]:
-    """Via Router: Client → Router → Worker, two hops."""
+    """Via Router: Client → Router → Service, two hops."""
     from daffi import Client, TCPTransport
     from daffi._serialization import SerdeFormat
 
@@ -250,23 +243,21 @@ def bench_via_router(serde: int, data: dict, label: str) -> list[float]:
     router_proc = mp.Process(
         target=_proc_router, args=(active_runtime(), HOST, router_port), daemon=True
     )
-    worker_proc = mp.Process(
-        target=_proc_worker, args=(active_runtime(), HOST, router_port), daemon=True
+    service_proc = mp.Process(
+        target=_proc_routed_service,
+        args=(active_runtime(), HOST, router_port),
+        daemon=True,
     )
 
     router_proc.start()
     try:
         _wait_for_port(router_port)
-        worker_proc.start()
-        time.sleep(0.4)
+        service_proc.start()
 
-        client = Client(
-            app_name="perf-router-caller",
-            transport=TCPTransport(HOST, router_port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
-        c = conn.rpc(timeout=TIMEOUT, serde=serde)
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, router_port), runtime=active_runtime())
+        conn.wait_for_services(SERVICE, timeout=30)
+        c = conn.rpc(SERVICE, timeout=TIMEOUT, serde=serde)
 
         print(f"    [router/{label}] warming up ({WARMUP} calls)…", end="", flush=True)
         for _ in range(WARMUP):
@@ -284,8 +275,8 @@ def bench_via_router(serde: int, data: dict, label: str) -> list[float]:
         _quiet_teardown(client.stop)
         return latencies
     finally:
-        _quiet_teardown(worker_proc.terminate)
-        worker_proc.join(timeout=5)
+        _quiet_teardown(service_proc.terminate)
+        service_proc.join(timeout=5)
         _quiet_teardown(router_proc.terminate)
         router_proc.join(timeout=5)
 
@@ -322,7 +313,7 @@ def main() -> None:
             direct_lat = bench_direct(serde, data, label)
             _report(f"Direct/{label}", direct_lat)
 
-            print(f"  Layout 2: Via Router (Client → Router → Worker)")
+            print(f"  Layout 2: Via Router (Client → Router → Service)")
             router_lat = bench_via_router(serde, data, label)
             _report(f"Router/{label}", router_lat)
 

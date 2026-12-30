@@ -1,7 +1,7 @@
 """
-Crash-diagnosis harness for the long-running router/worker scenario.
+Crash-diagnosis harness for the long-running router/service scenario.
 
-Runs:  N_CALLERS callers  →  Router  →  Worker(N_WORKERS threads)
+Runs:  N_CALLERS callers  →  Router  →  Service(N_WORKERS threads)
 
 Each subprocess writes its native (Zig) log to a separate file so we can
 reconstruct the exact event sequence across processes when a crash occurs.
@@ -11,7 +11,7 @@ Usage:
 
 Log files:
     /tmp/dafi_router.log   — router process (Zig native log)
-    /tmp/dafi_worker.log   — worker process (Zig native log + faulthandler)
+    /tmp/dafi_service.log  — service process(Zig native log + faulthandler)
     /tmp/dafi_callers.log  — callers process (Zig native log)
 """
 
@@ -30,10 +30,11 @@ mp.set_start_method("spawn", force=True)
 import sys, time, socket, os, logging
 
 HOST = "127.0.0.1"
+SERVICE = "diag"  # what clients call: conn.rpc(SERVICE)
 PAYLOAD = {"x": 42, "msg": "hello"}
 
 ROUTER_LOG = "/tmp/dafi_router.log"
-WORKER_LOG = "/tmp/dafi_worker.log"
+SERVICE_LOG = "/tmp/dafi_service.log"
 CALLERS_LOG = "/tmp/dafi_callers.log"
 
 
@@ -68,15 +69,13 @@ def proc_router(runtime: str, port):
 
     from daffi import Router, TCPTransport
 
-    r = Router(
-        app_name="diag-router", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    r.start()
+    r = Router()
+    r.start(TCPTransport(HOST, port), runtime=runtime)
     r.join()
 
 
-def proc_worker(runtime: str, port, n_workers):
-    _redirect_native_log(WORKER_LOG, native_level=0)
+def proc_service(runtime: str, port, n_workers):
+    _redirect_native_log(SERVICE_LOG, native_level=0)
 
     # Enable faulthandler on fd-2 (now the log file) so SIGSEGV/SIGABRT dumps
     # a native Python stack trace into the log.
@@ -86,38 +85,36 @@ def proc_worker(runtime: str, port, n_workers):
 
     logging.basicConfig(
         level=logging.DEBUG,
-        filename=WORKER_LOG,
+        filename=SERVICE_LOG,
         filemode="a",
-        format="%(asctime)s [py-worker] %(levelname)s %(message)s",
+        format="%(asctime)s [py-service] %(levelname)s %(message)s",
     )
 
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(p):
         return p
 
-    logging.info(f"worker starting  n_workers={n_workers}")
-    c = Client(
-        app_name="diag-worker",
-        workers=n_workers,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
+    logging.info(f"service starting  n_workers={n_workers}")
+    service.connect_to_router(
+        TCPTransport(HOST, port), workers=n_workers, runtime=runtime
     )
-    c.connect()
-    logging.info("worker connected and ready")
+    logging.info("service connected and ready")
 
     try:
         while True:
             time.sleep(1)
     except (KeyboardInterrupt, SystemExit):
-        logging.info("worker received interrupt")
+        logging.info("service received interrupt")
     except Exception as e:
-        logging.exception(f"worker exception: {e}")
+        logging.exception(f"service exception: {e}")
     finally:
-        logging.info("worker stopping")
-        c.stop()
-    logging.info("worker done")
+        logging.info("service stopping")
+        service.stop()
+    logging.info("service done")
 
 
 def proc_callers(runtime: str, port, n_callers, delay_s):
@@ -136,12 +133,8 @@ def proc_callers(runtime: str, port, n_callers, delay_s):
     clients = []
     for i in range(n_callers):
         try:
-            cl = Client(
-                app_name=f"dc-{i:03d}",
-                transport=TCPTransport(HOST, port),
-                runtime=runtime,
-            )
-            clients.append((cl, cl.connect()))
+            cl = Client()
+            clients.append((cl, cl.connect(TCPTransport(HOST, port), runtime=runtime)))
         except Exception as e:
             if i < 5:
                 logging.warning(f"caller {i} connect failed: {e}")
@@ -154,7 +147,7 @@ def proc_callers(runtime: str, port, n_callers, delay_s):
     lock = threading.Lock()
 
     def run(cl, conn):
-        rpc = conn.rpc(timeout=10)
+        rpc = conn.rpc(SERVICE, timeout=10)
         while not stop.is_set():
             try:
                 rpc.echo(PAYLOAD)
@@ -205,7 +198,7 @@ if __name__ == "__main__":
     MAX_WAIT_S = int(sys.argv[4]) if len(sys.argv) > 4 else 120
 
     # Clear previous logs
-    for p in (ROUTER_LOG, WORKER_LOG, CALLERS_LOG):
+    for p in (ROUTER_LOG, SERVICE_LOG, CALLERS_LOG):
         open(p, "w").close()
 
     print(
@@ -214,7 +207,7 @@ if __name__ == "__main__":
         flush=True,
     )
     print(
-        f"logs: router={ROUTER_LOG}  worker={WORKER_LOG}  " f"callers={CALLERS_LOG}",
+        f"logs: router={ROUTER_LOG}  service={SERVICE_LOG}  " f"callers={CALLERS_LOG}",
         flush=True,
     )
 
@@ -227,14 +220,14 @@ if __name__ == "__main__":
         ),
         daemon=True,
     )
-    worker = mp.Process(
-        target=proc_worker, args=(active_runtime(), port, N_WORKERS), daemon=True
+    service = mp.Process(
+        target=proc_service, args=(active_runtime(), port, N_WORKERS), daemon=True
     )
 
     router.start()
     time.sleep(0.5)
-    worker.start()
-    time.sleep(2.5)  # wait for worker to connect + handshake
+    service.start()
+    time.sleep(2.5)  # wait for the service to connect + handshake
 
     callers = mp.Process(
         target=proc_callers,
@@ -253,7 +246,7 @@ if __name__ == "__main__":
         elapsed += poll_interval
 
         r_ok = router.is_alive()
-        w_ok = worker.is_alive()
+        w_ok = service.is_alive()
         c_ok = callers.is_alive()
 
         if not r_ok or not w_ok:
@@ -261,13 +254,13 @@ if __name__ == "__main__":
             if not r_ok:
                 who.append(f"ROUTER(exitcode={router.exitcode})")
             if not w_ok:
-                who.append(f"WORKER(exitcode={worker.exitcode})")
+                who.append(f"SERVICE(exitcode={service.exitcode})")
             crash_at = elapsed
             print(f"\n!!! CRASH at t={elapsed}s: {', '.join(who)} !!!", flush=True)
             break
 
         if elapsed % 15 == 0:
-            print(f"t={elapsed:4d}s  router=OK  worker=OK  callers={c_ok}", flush=True)
+            print(f"t={elapsed:4d}s  router=OK  service=OK  callers={c_ok}", flush=True)
 
     else:
         print(
@@ -275,12 +268,12 @@ if __name__ == "__main__":
         )
 
     # ── kill everything ───────────────────────────────────────────────────────
-    for p in (callers, worker, router):
+    for p in (callers, service, router):
         try:
             p.terminate()
         except Exception:
             pass
-    for p in (callers, worker, router):
+    for p in (callers, service, router):
         p.join(timeout=5)
 
     # ── print logs ────────────────────────────────────────────────────────────
@@ -293,9 +286,9 @@ if __name__ == "__main__":
         print(_tail(ROUTER_LOG, 60))
 
         print(f"\n{SEP}")
-        print(f"WORKER log (last 80 lines from {WORKER_LOG}):")
+        print(f"SERVICE log (last 80 lines from {SERVICE_LOG}):")
         print(SEP)
-        print(_tail(WORKER_LOG, 80))
+        print(_tail(SERVICE_LOG, 80))
 
         print(f"\n{SEP}")
         print(f"CALLERS log (last 20 lines from {CALLERS_LOG}):")

@@ -46,35 +46,34 @@ def test_safe_serdes_refuses_pickle():
 
 
 class _Cb:
+    name = "svc.f"
     is_coroutine = False
 
     def __call__(self, *a, **k):
         return "ran"
 
 
-def test_default_invoke_accepts_pickle(monkeypatch):
+def test_default_invoke_accepts_pickle():
     from daffi import _task_dispatcher
     from daffi._bindings import MessageFlag
 
-    monkeypatch.setattr(_task_dispatcher, "_lookup", lambda name, exposed: _Cb())
     data, _ = Serializer.serialize(SerdeFormat.PICKLE, "x")
     result, flag, serde = _task_dispatcher._invoke_callback(
-        "f", SerdeFormat.PICKLE, data
+        _Cb(), SerdeFormat.PICKLE, data
     )
     assert flag == MessageFlag.RESPONSE
     assert result == "ran"
     assert serde == SerdeFormat.PICKLE
 
 
-def test_safe_invoke_never_unpickles(monkeypatch):
+def test_safe_invoke_never_unpickles():
     from daffi import _task_dispatcher
     from daffi._bindings import MessageFlag
 
     _Booby.unpickled.clear()
-    monkeypatch.setattr(_task_dispatcher, "_lookup", lambda name, exposed: _Cb())
     data, _ = Serializer.serialize(SerdeFormat.PICKLE, _Booby())
     result, flag, serde = _task_dispatcher._invoke_callback(
-        "f", SerdeFormat.PICKLE, data, accepted=SerdeFormat.SAFE
+        _Cb(), SerdeFormat.PICKLE, data, accepted=SerdeFormat.SAFE
     )
     assert flag == MessageFlag.ERROR
     assert serde == SerdeFormat.JSON

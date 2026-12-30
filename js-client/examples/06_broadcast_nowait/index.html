@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>daffi — broadcast_nowait()</title>
+  <script src="../../daffi.js"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 740px; margin: 40px auto; padding: 0 16px; background: #0f0f0f; color: #e0e0e0; }
+    h1   { color: #60a5fa; margin-bottom: 4px; }
+    p    { color: #94a3b8; margin-top: 0; font-size: 0.9rem; }
+    code { background: #1e1e2e; padding: 1px 6px; border-radius: 4px; font-size: 0.85em; }
+    .card { background: #1e1e2e; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; }
+    label { display: block; margin-bottom: 8px; color: #94a3b8; font-size: 0.85rem; }
+    input[type=text], textarea {
+      background: #13131f; border: 1px solid #374151; border-radius: 6px;
+      color: #e0e0e0; padding: 6px 10px; margin-right: 6px;
+    }
+    textarea { width: 100%; box-sizing: border-box; font-family: monospace; font-size: 0.82rem; resize: vertical; }
+    button {
+      background: #2563eb; color: #fff; border: none; border-radius: 6px;
+      padding: 7px 16px; cursor: pointer; font-size: 0.9rem; margin-right: 6px; margin-top: 4px;
+    }
+    button:disabled { background: #374151; cursor: not-allowed; }
+    button.connect  { background: #10b981; }
+    button.danger   { background: #ef4444; }
+
+    #log { background: #13131f; border-radius: 6px; padding: 12px; min-height: 100px;
+           font-family: monospace; font-size: 0.82rem; white-space: pre-wrap;
+           color: #a0aec0; overflow-y: auto; max-height: 220px; }
+    .ok  { color: #34d399; }
+    .err { color: #f87171; }
+    .inf { color: #60a5fa; }
+    .dim { color: #6b7280; }
+  </style>
+</head>
+<body>
+
+<h1>daffi — <code>broadcast_nowait()</code></h1>
+<p>
+  Calls <strong>every running copy</strong> of the <code>notifications</code> service — no
+  waiting, no result.  Check the terminal of each copy to confirm the message arrived.
+</p>
+<p>Start order: <code>1_router.py</code> → <code>2_service.py</code> in several terminals →
+  open this page.</p>
+
+<div class="card">
+  <label>Router WebSocket URL</label>
+  <input type="text" id="wsUrl" value="ws://127.0.0.1:6021" style="width:220px">
+  <button class="connect" id="btnConnect">Connect</button>
+  <button class="danger"  id="btnDisconnect" disabled>Disconnect</button>
+</div>
+
+<!-- notify -->
+<div class="card">
+  <label>
+    <strong>broadcast_nowait notify(message)</strong> — send a string to every copy.
+  </label>
+  <input type="text" id="notifyMsg" value="hello from the browser" style="width:280px">
+  <button id="btnNotify" disabled>broadcast_nowait('notifications').notify()</button>
+</div>
+
+<!-- process -->
+<div class="card">
+  <label>
+    <strong>broadcast_nowait process(payload)</strong> — send a JSON payload to every copy.
+  </label>
+  <textarea id="processPayload" rows="3">{"event": "user_action", "data": {"clicks": 42, "page": "/home"}}</textarea>
+  <br><br>
+  <button id="btnProcess" disabled>broadcast_nowait('notifications').process()</button>
+</div>
+
+<div class="card">
+  <label>Log</label>
+  <div id="log"></div>
+</div>
+
+<script>
+  const log = (msg, cls) => {
+    const el = document.getElementById('log');
+    el.innerHTML += `<span class="${cls||''}">${msg}</span>\n`;
+    el.scrollTop = el.scrollHeight;
+  };
+
+  let conn = null;
+
+  const setButtons = (on) => {
+    ['btnNotify','btnProcess','btnDisconnect']
+      .forEach(id => document.getElementById(id).disabled = !on);
+    document.getElementById('btnConnect').disabled = on;
+  };
+
+  document.getElementById('btnConnect').onclick = async () => {
+    const url = document.getElementById('wsUrl').value;
+    log(`Connecting to ${url} …`, 'inf');
+    try {
+      const client = new DaffiClient('browser-broadcast-nw-client', {
+        serde: 'json',  // for every call that does not name its own
+      });
+      client.addEventHandler(e => log(`  ← event: ${e.type} [${e.member}]`, 'dim'));
+      conn = await client.connect(url);
+      log('Connected!', 'ok');
+      setButtons(true);
+    } catch (err) { log(`Connect failed: ${err}`, 'err'); }
+  };
+
+  document.getElementById('btnDisconnect').onclick = () => {
+    conn = null;
+    log('Disconnected.', 'inf');
+    setButtons(false);
+  };
+
+  document.getElementById('btnNotify').onclick = () => {
+    const msg = document.getElementById('notifyMsg').value;
+    log(`→ broadcast_nowait('notifications').notify(${JSON.stringify(msg)}) — sent to every copy`, 'inf');
+    try {
+      conn.broadcast_nowait('notifications').notify(msg);
+      log('  (check the terminal of each copy)', 'dim');
+    } catch (err) { log(`Error: ${err}`, 'err'); }
+  };
+
+  document.getElementById('btnProcess').onclick = () => {
+    let payload;
+    try { payload = JSON.parse(document.getElementById('processPayload').value); }
+    catch { log('Invalid JSON in payload field', 'err'); return; }
+    log(`→ broadcast_nowait('notifications').process(${JSON.stringify(payload)}) — sent to every copy`, 'inf');
+    try {
+      conn.broadcast_nowait('notifications').process(payload);
+      log('  (check the terminal of each copy)', 'dim');
+    } catch (err) { log(`Error: ${err}`, 'err'); }
+  };
+
+</script>
+</body>
+</html>

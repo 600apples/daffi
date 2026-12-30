@@ -19,92 +19,24 @@ import multiprocessing as mp
 
 import pytest
 
+from daffi import TCPTransport
+from daffi.aio import AsyncClient
+
 from .conftest import (
     HOST,
+    SERVICE,
     TIMEOUT,
     wait_for_port,
-    wait_for_members,
-    silence_subprocess,
+    wait_for_services,
     quiet_kill,
+    proc_router,
+    proc_routed_service,
+    proc_service,
 )
 
 N_TASKS = 50
 CALLS_PER_TASK = 20
-
-
-# ── subprocess entry points ───────────────────────────────────────────────────
-
-
-def _proc_service(runtime: str, port: int) -> None:
-    silence_subprocess(runtime)
-
-    async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncService
-
-        @callback
-        async def echo(payload):
-            return payload
-
-        @callback
-        async def add(a: int, b: int) -> int:
-            return a + b
-
-        svc = AsyncService(
-            app_name="conc-aio-service",
-            workers=16,
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-        )
-        await svc.start()
-        await svc.join()
-
-    asyncio.run(_main())
-
-
-def _proc_router(runtime: str, port: int) -> None:
-    silence_subprocess(runtime)
-
-    async def _main():
-        from daffi.aio import AsyncRouter
-        from daffi import TCPTransport
-
-        r = AsyncRouter(
-            app_name="conc-aio-router",
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-        )
-        await r.start()
-        await r.join()
-
-    asyncio.run(_main())
-
-
-def _proc_worker(runtime: str, port: int) -> None:
-    silence_subprocess(runtime)
-
-    async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncClient
-
-        @callback
-        async def echo(payload):
-            return payload
-
-        @callback
-        async def add(a: int, b: int) -> int:
-            return a + b
-
-        client = AsyncClient(
-            app_name="conc-aio-worker",
-            workers=16,
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-        )
-        await client.connect()
-        await client.join()
-
-    asyncio.run(_main())
+N_WORKERS = 16
 
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
@@ -113,24 +45,21 @@ def _proc_worker(runtime: str, port: int) -> None:
 @pytest.fixture
 def direct_svc(free_port):
     proc = mp.Process(
-        target=_proc_service,
-        args=(
-            active_runtime(),
-            free_port,
-        ),
+        target=proc_service,
+        args=(active_runtime(), free_port, SERVICE, N_WORKERS),
         daemon=True,
     )
     proc.start()
     wait_for_port(free_port)
-    wait_for_members(free_port, {"conc-aio-service"})
+    wait_for_services(free_port, SERVICE)
     yield free_port
     quiet_kill(proc)
 
 
 @pytest.fixture
-def router_worker(free_port):
+def router_service(free_port):
     rproc = mp.Process(
-        target=_proc_router,
+        target=proc_router,
         args=(
             active_runtime(),
             free_port,
@@ -141,15 +70,12 @@ def router_worker(free_port):
     wait_for_port(free_port)
 
     wproc = mp.Process(
-        target=_proc_worker,
-        args=(
-            active_runtime(),
-            free_port,
-        ),
+        target=proc_routed_service,
+        args=(active_runtime(), free_port, SERVICE, N_WORKERS),
         daemon=True,
     )
     wproc.start()
-    wait_for_members(free_port, {"conc-aio-worker"})
+    wait_for_services(free_port, SERVICE)
     yield free_port
     quiet_kill(wproc)
     quiet_kill(rproc)
@@ -163,16 +89,11 @@ class TestSharedConnectionDirectAsync:
     """Many async tasks sharing ONE AsyncClient connection → AsyncService."""
 
     async def test_concurrent_echo_shared_conn(self, direct_svc):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="conc-shared-direct",
-            transport=TCPTransport(HOST, direct_svc),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, direct_svc), runtime=active_runtime()
         )
-        conn = await client.connect()
-        proxy = conn.rpc(timeout=TIMEOUT)
+        proxy = conn.rpc(SERVICE, timeout=TIMEOUT)
 
         async def _task(idx: int):
             for i in range(CALLS_PER_TASK):
@@ -185,16 +106,11 @@ class TestSharedConnectionDirectAsync:
             await client.stop()
 
     async def test_concurrent_add_shared_conn(self, direct_svc):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="conc-add-direct",
-            transport=TCPTransport(HOST, direct_svc),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, direct_svc), runtime=active_runtime()
         )
-        conn = await client.connect()
-        proxy = conn.rpc(timeout=TIMEOUT)
+        proxy = conn.rpc(SERVICE, timeout=TIMEOUT)
 
         async def _task(a: int, b: int):
             return await proxy.add(a, b)
@@ -213,21 +129,16 @@ class TestIndependentConnectionsDirectAsync:
     """Many independent AsyncClient connections → AsyncService."""
 
     async def test_concurrent_independent_echo(self, direct_svc):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        clients = [
-            AsyncClient(
-                app_name=f"conc-ind-{i}",
-                transport=TCPTransport(HOST, direct_svc),
-                runtime=active_runtime(),
-            )
-            for i in range(N_TASKS)
-        ]
-        conns = await asyncio.gather(*[c.connect() for c in clients])
+        clients = [AsyncClient() for _ in range(N_TASKS)]
+        conns = await asyncio.gather(
+            *[
+                c.connect(TCPTransport(HOST, direct_svc), runtime=active_runtime())
+                for c in clients
+            ]
+        )
 
         async def _task(conn, idx):
-            proxy = conn.rpc(timeout=TIMEOUT)
+            proxy = conn.rpc(SERVICE, timeout=TIMEOUT)
             for i in range(CALLS_PER_TASK):
                 result = await proxy.echo(f"{idx}-{i}")
                 assert result == f"{idx}-{i}"
@@ -240,19 +151,14 @@ class TestIndependentConnectionsDirectAsync:
 
 @pytest.mark.asyncio
 class TestSharedConnectionRouterAsync:
-    """Many async tasks sharing ONE AsyncClient connection → AsyncRouter → Worker."""
+    """Many async tasks sharing ONE AsyncClient connection → AsyncRouter → Service."""
 
-    async def test_concurrent_echo_shared_conn(self, router_worker):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="conc-shared-router",
-            transport=TCPTransport(HOST, router_worker),
-            runtime=active_runtime(),
+    async def test_concurrent_echo_shared_conn(self, router_service):
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, router_service), runtime=active_runtime()
         )
-        conn = await client.connect()
-        proxy = conn.rpc(timeout=TIMEOUT)
+        proxy = conn.rpc(SERVICE, timeout=TIMEOUT)
 
         async def _task(idx: int):
             for i in range(CALLS_PER_TASK):
@@ -264,17 +170,12 @@ class TestSharedConnectionRouterAsync:
         finally:
             await client.stop()
 
-    async def test_concurrent_add_shared_conn(self, router_worker):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="conc-add-router",
-            transport=TCPTransport(HOST, router_worker),
-            runtime=active_runtime(),
+    async def test_concurrent_add_shared_conn(self, router_service):
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, router_service), runtime=active_runtime()
         )
-        conn = await client.connect()
-        proxy = conn.rpc(timeout=TIMEOUT)
+        proxy = conn.rpc(SERVICE, timeout=TIMEOUT)
 
         async def _task(a, b):
             return await proxy.add(a, b)
@@ -290,24 +191,19 @@ class TestSharedConnectionRouterAsync:
 
 @pytest.mark.asyncio
 class TestIndependentConnectionsRouterAsync:
-    """Many independent AsyncClient connections → AsyncRouter → Worker."""
+    """Many independent AsyncClient connections → AsyncRouter → Service."""
 
-    async def test_concurrent_independent_echo(self, router_worker):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        clients = [
-            AsyncClient(
-                app_name=f"conc-rind-{i}",
-                transport=TCPTransport(HOST, router_worker),
-                runtime=active_runtime(),
-            )
-            for i in range(N_TASKS)
-        ]
-        conns = await asyncio.gather(*[c.connect() for c in clients])
+    async def test_concurrent_independent_echo(self, router_service):
+        clients = [AsyncClient() for _ in range(N_TASKS)]
+        conns = await asyncio.gather(
+            *[
+                c.connect(TCPTransport(HOST, router_service), runtime=active_runtime())
+                for c in clients
+            ]
+        )
 
         async def _task(conn, idx):
-            proxy = conn.rpc(timeout=TIMEOUT)
+            proxy = conn.rpc(SERVICE, timeout=TIMEOUT)
             for i in range(CALLS_PER_TASK):
                 result = await proxy.echo(f"r-{idx}-{i}")
                 assert result == f"r-{idx}-{i}"

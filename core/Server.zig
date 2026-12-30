@@ -5,6 +5,7 @@ const serde = @import("serde.zig");
 const network = @import("network.zig");
 const handlers = @import("handlers.zig");
 const store = @import("store.zig");
+const TasksQueue = store.TasksQueue;
 const runtime = @import("runtime.zig");
 const EventLoop = runtime.EventLoop;
 const posix = std.posix;
@@ -620,7 +621,9 @@ pub fn stop(conn_num: usize) void {
     rt.live_mutex.lock();
     rt.stopping = true;
     rt.live_mutex.unlock();
-    // Wakes callers blocked writing to a peer, so they release soon.
+    // Wakes workers waiting for a task, and callers blocked writing to a
+    // peer, so they release soon.
+    if (tasksOf(rt)) |tasks| tasks.close() else |_| {}
     rt.interruptAllLive();
     const deadline = misc.monotonicMs() + DRAIN_TIMEOUT_MS;
     while (rt.users.load(.acquire) != 0) {
@@ -1239,6 +1242,40 @@ pub fn getMessageForServerWorker(conn_num: usize) !?*Message {
         .Service => |*s| s.tasks_queue.getMessageFromQueue(),
         .Router => error.QueueNotSupported,
     };
+}
+
+/// The task queue of a Service.  Call with the server held.
+fn tasksOf(rt: *Runtime) !*TasksQueue {
+    return switch (rt.server_handler.*) {
+        .Service => |*s| &s.tasks_queue,
+        .Router => error.QueueNotSupported,
+    };
+}
+
+/// See `TasksQueue.openLane`.
+pub fn openTaskLane(conn_num: usize, name: []const u8, max_pending: usize, max_bytes: usize) !u32 {
+    const rt = try acquire(conn_num);
+    defer rt.release();
+    return (try tasksOf(rt)).openLane(rt.allocator, name, max_pending, max_bytes);
+}
+
+/// See `TasksQueue.take`.  `stop` ends the wait.
+pub fn takeTask(conn_num: usize, lane: u32, mode: TasksQueue.TakeMode) TasksQueue.Taken {
+    const rt = acquire(conn_num) catch return .closed;
+    defer rt.release();
+    return (tasksOf(rt) catch return .closed).take(lane, mode);
+}
+
+pub fn wakeTaskLane(conn_num: usize, lane: u32) void {
+    const rt = acquire(conn_num) catch return;
+    defer rt.release();
+    (tasksOf(rt) catch return).wakeLane(lane);
+}
+
+pub fn closeTaskLane(conn_num: usize, lane: u32) void {
+    const rt = acquire(conn_num) catch return;
+    defer rt.release();
+    (tasksOf(rt) catch return).closeLane(lane);
 }
 
 /// Start accepting on every listener.  Call once, after a Service has set

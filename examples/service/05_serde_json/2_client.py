@@ -8,8 +8,7 @@ or any other language that can speak daffi's wire protocol.
 Run 1_service.py first.
 """
 
-from daffi import Client, TCPTransport
-from daffi import SerdeFormat, TCPTransport
+from daffi import Client, SerdeFormat, TCPTransport
 
 CART = {
     "customer": "Bob",
@@ -21,10 +20,10 @@ CART = {
 }
 
 if __name__ == "__main__":
-    client = Client(app_name="json-client", transport=TCPTransport("0.0.0.0", 5005))
-    conn = client.connect()
+    client = Client(client_name="json-client", serde=SerdeFormat.JSON)
+    conn = client.connect(TCPTransport("127.0.0.1", 5005))
 
-    rpc = conn.rpc(timeout=5, serde=SerdeFormat.JSON)
+    rpc = conn.rpc("carts", timeout=5)
     summary = rpc.summarise(CART)
     print(f"summary: {summary}")
 

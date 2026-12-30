@@ -80,10 +80,10 @@ def bare_root():
         root.setLevel(level)
 
 
-def test_loggers_are_not_created_per_app_name():
+def test_loggers_are_not_created_per_node_name():
     before = set(logging.Logger.manager.loggerDict)
     for i in range(50):
-        get_daffi_logger(f"client[app-{i}]", colors.red)
+        get_daffi_logger(f"client[node-{i}]", colors.red)
     assert set(logging.Logger.manager.loggerDict) - before <= {"daffi"}
     assert len(logging.getLogger("daffi").handlers) == 2
 

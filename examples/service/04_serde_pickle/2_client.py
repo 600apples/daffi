@@ -2,13 +2,12 @@
 service/04_serde_pickle — Client side.
 
 Sends a rich Python dataclass (Order) to the service using PICKLE
-serialisation (the default).  The service returns the updated object.
+serialisation (`serde=` of the client).  The service returns the updated object.
 
 Run 1_service.py first.
 """
 
-from daffi import Client, TCPTransport
-from daffi import SerdeFormat, TCPTransport
+from daffi import Client, SerdeFormat, TCPTransport
 from models import Order, LineItem, OrderStatus
 
 if __name__ == "__main__":
@@ -27,10 +26,10 @@ if __name__ == "__main__":
         f"status={order.status.value}"
     )
 
-    client = Client(app_name="order-client", transport=TCPTransport("0.0.0.0", 5004))
-    conn = client.connect()
+    client = Client(client_name="order-client", serde=SerdeFormat.PICKLE)
+    conn = client.connect(TCPTransport("127.0.0.1", 5004))
 
-    rpc = conn.rpc(timeout=5, serde=SerdeFormat.PICKLE)
+    rpc = conn.rpc("orders", timeout=5)
     updated = rpc.process_order(order)
 
     print(

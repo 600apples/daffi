@@ -8,10 +8,12 @@ supported; use PICKLE for those.
 Run first, then run 2_client.py.
 """
 
-from daffi import Service, callback, TCPTransport
+from daffi import Service, TCPTransport
+
+service = Service("carts")
 
 
-@callback
+@service.callback
 def summarise(data: dict) -> dict:
     items = data.get("items", [])
     total = sum(i["price"] * i["qty"] for i in items)
@@ -20,7 +22,6 @@ def summarise(data: dict) -> dict:
 
 
 if __name__ == "__main__":
-    svc = Service(app_name="json-service", transport=TCPTransport("0.0.0.0", 5005))
-    svc.start()
+    service.start(TCPTransport("0.0.0.0", 5005))
     print("Service running on 0.0.0.0:5005 — press Ctrl+C to stop.")
-    svc.join()
+    service.join()

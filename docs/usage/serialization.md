@@ -2,7 +2,7 @@
 
 Daffi supports multiple serialization formats, allowing applications to choose between interoperability, readability, flexibility, and performance.
 
-Specify the desired format using `serde=SerdeFormat.X` on a communication method.
+Choose the format of one call with `serde=SerdeFormat.X`, or of all calls of a client with `Client(serde=SerdeFormat.X)`. The result comes back in the same format.
 
 | Format | Description | Typical use case |
 |---|---|---|
@@ -16,24 +16,22 @@ Specify the desired format using `serde=SerdeFormat.X` on a communication method
 ## Examples
 
 ```python
-from daffi import Client, SerdeFormat
+from daffi import Client, SerdeFormat, TCPTransport
 
-conn = client.connect()
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 5000))
 
 # MessagePack (default)
-result = conn.rpc(timeout=5).add(1, 2)
+result = conn.rpc("calc", timeout=5).add(1, 2)
 
 # JSON
-result = conn.rpc(
-    timeout=5,
-    serde=SerdeFormat.JSON,
-).add(1, 2)
+result = conn.rpc("calc", timeout=5, serde=SerdeFormat.JSON).add(1, 2)
 
 # Opaque binary data
-result = conn.rpc(
-    timeout=5,
-    serde=SerdeFormat.OPAQUE,
-).receive_data(binary_payload)
+result = conn.rpc("files", timeout=5, serde=SerdeFormat.OPAQUE).receive_data(b"...")
+
+# JSON for every call that does not name a format
+json_client = Client(serde=SerdeFormat.JSON)
 ```
 
 ---
@@ -65,11 +63,11 @@ class Order:
     order_id: str
     amount: float
 
-client = Client(transport=TCPTransport("127.0.0.1", 5004))
-conn = client.connect()
+client = Client(serde=SerdeFormat.PICKLE)
+conn = client.connect(TCPTransport("127.0.0.1", 5004))
 
 order = Order(order_id="ORD-001", amount=99.95)
-result = conn.rpc(timeout=5, serde=SerdeFormat.PICKLE).process_order(order)
+result = conn.rpc("orders", timeout=5).process_order(order)
 ```
 
 ---
@@ -78,43 +76,16 @@ result = conn.rpc(timeout=5, serde=SerdeFormat.PICKLE).process_order(order)
 
 Deserializing untrusted pickle data can execute arbitrary code. Only use it when the sender and transmitted data are trusted.
 
-Daffi provides a receiver-side deserialization policy. The default `serdes=` is `SerdeFormat.ALL` (includes PICKLE). Pass `serdes=SerdeFormat.SAFE` to refuse pickle:
+Daffi provides a receiver-side deserialization policy. By default a service accepts every format, PICKLE included. Pass `serdes=SerdeFormat.SAFE` to refuse it:
 
 ```python
 from daffi import Service, SerdeFormat, TCPTransport
 
-svc = Service(
-    app_name="public-service",
+service = Service("public", callbacks=[add])
+service.start(
+    TCPTransport("127.0.0.1", 5004),
     serdes=SerdeFormat.SAFE,  # refuses PICKLE
-    transport=TCPTransport("127.0.0.1", 5004),
 )
 ```
 
-A request in a format outside `serdes=` is answered with `SerdeNotAllowed` and never decoded.
-
-PICKLE from a WebSocket peer is always refused: any web page can open a WebSocket to a server on the user's machine.
-
-!!! warning
-    Do not treat serialization format selection as a substitute for authentication or trust validation. Prefer `serdes=SerdeFormat.SAFE` together with `auth_token=` and [TLS](tls.md) when peers are not fully trusted.
-
----
-
-## Format comparison
-
-| Format | Cross-language | Arbitrary Python objects | Binary |
-|---|---|---|---|
-| `MSGPACK` | Yes | No | Yes |
-| `JSON` | Yes | No | No |
-| `OPAQUE` | Yes | No | Yes |
-| `PICKLE` | No | Yes | Yes |
-
----
-
-## Examples
-
-| Example | Location |
-|---|---|
-| PICKLE | `examples/service/04_serde_pickle/` |
-| JSON | `examples/service/05_serde_json/` |
-| OPAQUE | `examples/service/06_serde_opaque/` |
-| MSGPACK | `examples/service/07_serde_msgpack/` |
+`connect_to_router()` takes the same option. A request in a format outside `serdes=` is answered with `SerdeNotAllowed` and never decoded.

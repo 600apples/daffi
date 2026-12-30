@@ -4,15 +4,17 @@ service/07_serde_msgpack — Service side.
 MSGPACK serialisation is compact and language-agnostic.  It supports the
 same basic types as JSON (dict, list, str, int, float, bool, None) but
 encodes them in a binary format — smaller on the wire than JSON.  Default
-for ``rpc()`` / ``cast()``.
+for ``rpc()`` and ``broadcast()``.
 
 Run first, then run 2_client.py.
 """
 
-from daffi import Service, callback, TCPTransport
+from daffi import Service, TCPTransport
+
+service = Service("records")
 
 
-@callback
+@service.callback
 def transform(record: dict) -> dict:
     """Normalise field names and add a computed field."""
     result = {k.lower(): v for k, v in record.items()}
@@ -23,7 +25,6 @@ def transform(record: dict) -> dict:
 
 
 if __name__ == "__main__":
-    svc = Service(app_name="msgpack-service", transport=TCPTransport("0.0.0.0", 5007))
-    svc.start()
+    service.start(TCPTransport("0.0.0.0", 5007))
     print("Service running on 0.0.0.0:5007 — press Ctrl+C to stop.")
-    svc.join()
+    service.join()

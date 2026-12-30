@@ -70,6 +70,13 @@ fn replyError(comptime log: type, allocator: Allocator, conn: anytype, request: 
     conn.write(reply.data) catch |err| log.debug("error reply not delivered: {}", .{err});
 }
 
+const overload_text_len = 256;
+
+fn overloadText(buf: *[overload_text_len]u8, request: *Message) []const u8 {
+    return std.fmt.bufPrint(buf, "the service '{s}' has too many pending requests", .{TasksQueue.serviceOf(request)}) catch
+        "the service has too many pending requests";
+}
+
 /// A browser can open a WebSocket to any local server from any page, so a
 /// PICKLE payload from a WebSocket peer is never passed on: unpickling it
 /// would run code chosen by that page.
@@ -327,8 +334,9 @@ pub fn ServerHandler(comptime HandlerConnectionT: ConnectionType) type {
                     if (wants_reply) replyError(log_service, self.allocator, conn, message, "UnknownSender", UNKNOWN_SENDER);
                     return;
                 }
+                var text: [overload_text_len]u8 = undefined;
                 const id = if (wants_reply) self.routes.add(conn, uuid, null) catch {
-                    replyError(log_service, self.allocator, conn, message, "ServiceOverloaded", "the service has too many pending requests");
+                    replyError(log_service, self.allocator, conn, message, "ServiceOverloaded", overloadText(&text, message));
                     return;
                 } else uuid;
                 message.setUuid(id);
@@ -336,11 +344,11 @@ pub fn ServerHandler(comptime HandlerConnectionT: ConnectionType) type {
                     consumed.* = true;
                     return;
                 }
-                log_service.warn("task queue full ({d} pending), refusing request uuid={d}", .{ TasksQueue.max_pending, uuid });
+                log_service.warn("task queue full, refusing request uuid={d} for {s}", .{ uuid, message.getFuncName() });
                 message.setUuid(uuid);
                 if (wants_reply) {
                     self.routes.remove(null, id);
-                    replyError(log_service, self.allocator, conn, message, "ServiceOverloaded", "the service has too many pending requests");
+                    replyError(log_service, self.allocator, conn, message, "ServiceOverloaded", overloadText(&text, message));
                 }
             }
 
@@ -1083,8 +1091,9 @@ pub const ClientHandler = struct {
             self.task_pushed = true;
             return;
         }
-        log_client.warn("[{s}] task queue full ({d} pending), refusing request uuid={d}", .{ self.app_name, TasksQueue.max_pending, message.getUuid() });
-        if (message.getReturnResult()) replyError(log_client, self.allocator, conn, message, "ServiceOverloaded", "the worker has too many pending requests");
+        log_client.warn("[{s}] task queue full, refusing request uuid={d} for {s}", .{ self.app_name, message.getUuid(), message.getFuncName() });
+        var text: [overload_text_len]u8 = undefined;
+        if (message.getReturnResult()) replyError(log_client, self.allocator, conn, message, "ServiceOverloaded", overloadText(&text, message));
     }
 
     pub fn onResponse(self: *Self, _: *ParentConnT, message: *Message, consumed: *bool) !void {
