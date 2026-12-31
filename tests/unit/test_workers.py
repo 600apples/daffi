@@ -685,14 +685,16 @@ class TestDaemonExecutor:
     def test_an_exception_reaches_the_future_and_not_the_thread(
         self, make_executor, error
     ):
-        executor = make_executor(1, "de-error")
+        # A name of its own: the thread of the other case may still be ending.
+        name = f"de-error-{error.__name__}"
+        executor = make_executor(1, name)
 
         def fail():
             raise error("no")
 
         assert isinstance(executor.submit(fail).exception(WAIT), error)
         assert executor.submit(int, "5").result(WAIT) == 5
-        assert len(_threads("de-error")) == 1
+        assert len(_threads(name)) == 1
 
     def test_runs_at_most_max_workers_at_a_time(self, make_executor):
         executor, tracker = make_executor(3, "de-most"), Tracker()

@@ -504,3 +504,13 @@ def test_replies_are_decoded_per_format_and_stream_waits_per_chunk():
         ws._deliver({ uuid: last(), decoder: 0, data: 'x' });
         await streaming;
     """)
+
+
+def test_generated_name_fits_the_handshake_limit():
+    _run("""
+        check(/^localhost-0x[0-9a-f]{8}$/.test(new DaffiClient().clientName), 'short host kept');
+        location.hostname = 'h'.repeat(100) + '.example.com';
+        const name = new DaffiClient().clientName;
+        check(name.length === 64, name);
+        check(/^h+-0x[0-9a-f]{8}$/.test(name), name);
+    """)

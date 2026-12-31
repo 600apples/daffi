@@ -374,7 +374,7 @@ const _mp = (() => {
 
 function _generateClientName() {
     // location.hostname → bare host only ("localhost", "example.com"), no port/protocol.
-    const host = (typeof location !== 'undefined' && location.hostname) ? location.hostname : 'browser';
+    let host = (typeof location !== 'undefined' && location.hostname) ? location.hostname : 'browser';
     const bytes = new Uint32Array(1);
     if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
         crypto.getRandomValues(bytes);

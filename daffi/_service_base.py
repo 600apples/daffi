@@ -13,7 +13,6 @@ from typing import Any, Callable, ClassVar, Optional
 from daffi.app import ServerMode, _coerce_runtime, _coerce_serdes
 from daffi.exceptions import InitializationError
 from daffi.registry._executor import Executor, check_method
-from daffi.utils.misc import MAX_NAME_LEN
 from daffi.transports import Transport, _address_key
 
 # Methods a service may define to be told about peers.  Never offered.
@@ -164,10 +163,6 @@ class ServiceBase:
             )
         if "," in name:
             raise InitializationError(f"service_name {name!r} contains a comma")
-        if len(name.encode()) > MAX_NAME_LEN:
-            raise InitializationError(
-                f"service_name must be at most {MAX_NAME_LEN} bytes (got {name!r})"
-            )
 
     @property
     def _daffi_running(self) -> bool:
@@ -260,10 +255,6 @@ class HostedServices:
         for service_name, service in services.items():
             for name, func in service._daffi_methods().items():
                 full = f"{service_name}.{name}"
-                if len(full.encode()) > MAX_NAME_LEN:
-                    raise InitializationError(
-                        f"method name {full!r} is longer than {MAX_NAME_LEN} bytes"
-                    )
                 if full in executors:
                     raise InitializationError(f"two methods are named {full!r}")
                 executors[full] = Executor(func, full, workers[service_name])
