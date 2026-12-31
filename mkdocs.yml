@@ -1,4 +1,5 @@
 site_name: Daffi
+site_description: Daffi is a lightweight, high-performance inter-process communication framework powered by a compiled native core. Connect Python applications, distribute workloads, and exchange data with exceptional speed and minimal overhead.
 site_url: https://600apples.github.io/daffi/
 site_dir: mkdocs_files
 extra_css:
@@ -36,7 +37,7 @@ nav:
   - Getting Started: getting-started.md
   - Documentation:
       - Direct topology (Service): usage/service.md
-      - Router and workers: usage/router.md
+      - Router and services: usage/router.md
       - Communication patterns: usage/call-styles.md
       - Serialization: usage/serialization.md
       - Callbacks and concurrency: usage/callbacks.md
@@ -52,6 +53,7 @@ plugins:
 
 markdown_extensions:
   - admonition
+  - sane_lists
   - footnotes
   - attr_list
   - md_in_html

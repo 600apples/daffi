@@ -1,7 +1,7 @@
 """
 Shared data models for the router PICKLE serialisation example.
 
-Both 2_worker.py and 3_caller.py import from this module.
+Both 2_service.py and 3_caller.py import from this module.
 """
 
 from __future__ import annotations
@@ -26,6 +26,6 @@ class Task:
 @dataclass
 class TaskResult:
     task_id: str
-    worker: str
+    handled_by: str  # The copy of the service that did it.
     output: str
     success: bool = True

@@ -1,19 +1,13 @@
-from typing import Callable, Any
+from typing import Any, Callable
 
 
 def local(fn: Callable[..., Any] = None):
-    """
-    `local` decorator is used to skip callback or fetcher initialization for function.
-    IOW any method decorated with `local` is just regular local method but not fetcher or callback.
-    """
+    """Keep a public method of a :class:`~daffi.Service` to this process:
+    remote callers are not offered it.  Works as ``@local`` and ``@local()``."""
 
     def dec(fn: Callable[..., Any]):
-        if hasattr(fn, "local") or "local" not in fn.__dict__:
-            fn.local = True
+        # A staticmethod or classmethod is judged by the function inside it.
+        getattr(fn, "__func__", fn).local = True
         return fn
 
-    if callable(fn):
-        return dec(fn)
-
-    else:
-        return dec
+    return dec if fn is None else dec(fn)

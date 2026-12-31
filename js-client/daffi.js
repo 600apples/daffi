@@ -10,47 +10,45 @@
  * same CDN release — you do NOT need to host or specify it yourself.
  *
  *   <!-- Load the JS client (pin to a specific release tag). MessagePack is built in. -->
- *   <script src="https://cdn.jsdelivr.net/gh/600apples/daffi@4.0.2/js-client/daffi.js"></script>
+ *   <script src="https://cdn.jsdelivr.net/gh/600apples/daffi@5.0.0/js-client/daffi.js"></script>
  *
  *   <script>
- *     // wsUrl is REQUIRED — there is no default.
- *     const client = new DaffiClient("my-app", { wsUrl: "ws://127.0.0.1:5000" });
+ *     const client = new DaffiClient("my-app");
+ *     client.connect("ws://127.0.0.1:5000").then(conn => console.log(conn));
  *   </script>
  *
  * ─────────────────────────────────────────────────────────────────────────────
  * QUICK START
  * ─────────────────────────────────────────────────────────────────────────────
  *   // Explicit name:
- *   const client = new DaffiClient("my-app", { wsUrl: "ws://127.0.0.1:5000" });
+ *   const client = new DaffiClient("my-app");
  *   // Auto-generated name ("localhost-0x3f9a12bc"):
- *   const client = new DaffiClient({ wsUrl: "ws://127.0.0.1:5000" });
- *   const conn   = await client.connect();
+ *   const client = new DaffiClient();
  *
- *   // Call a remote function and get the result
- *   const sum = await conn.rpc({ timeout: 5000 }).add(3, 4);
+ *   const conn = await client.connect("ws://127.0.0.1:5000");
+ *
+ *   // Name the service, then call its method
+ *   const sum = await conn.rpc("calc", { timeout: 5000 }).add(3, 4);
  *
  *   // Fire-and-forget (no result)
- *   conn.rpc_nowait().log("hello");
+ *   conn.rpc_nowait("calc").log("hello");
  *
- *   // Broadcast to every peer that exposes the method, collect all results
- *   const all = await conn.cast({ timeout: 5000 }).add(3, 4);
- *   // → { "worker-1": 7, "worker-2": 7 }
+ *   // Call every running copy of the service, collect all results
+ *   const all = await conn.broadcast("calc", { timeout: 5000 }).add(3, 4);
+ *   // → { "myhost-0x3f9a": 7, "myhost-0x81c2": 7 }
  *
- *   // Fire-and-forget broadcast
- *   conn.cast_nowait().notify("event");
+ *   // The same calls without repeating the service name
+ *   const calc = conn.bind("calc");
+ *   await calc.rpc().add(3, 4);
  *
  * ─────────────────────────────────────────────────────────────────────────────
- * DaffiClient([name,] options)
+ * DaffiClient([clientName,] [options])
  * ─────────────────────────────────────────────────────────────────────────────
- *   name              string   — Unique name for this browser client.
+ *   clientName        string   — Unique name for this browser client.
  *                                Optional.  When omitted, a name is generated
  *                                automatically as  "hostname-0x<random32>"
  *                                (e.g. "localhost-0x3f9a12bc"), mirroring the
  *                                auto-naming behaviour of the Python client.
- *
- *   options.wsUrl     string   — REQUIRED. WebSocket URL of the daffi Service
- *                                or Router.  No default — must always be set
- *                                explicitly (e.g. "ws://127.0.0.1:5000").
  *
  *   options.autoreconnect  boolean — When true, automatically reconnect to the
  *                                    server after a disconnect.  The first retry
@@ -60,17 +58,25 @@
  *
  *   options.reconnectDelay number (ms) — Base reconnect delay.  Default: 2000.
  *
+ *   options.serde     string|number — Format of every call that does not name
+ *                              its own (see SERDE below).  When omitted, calls
+ *                              use "msgpack" and streams "raw".
+ *
+ * ─────────────────────────────────────────────────────────────────────────────
+ * client.connect(wsUrl, [options]) → Promise<Connection>
+ * ─────────────────────────────────────────────────────────────────────────────
+ *   Connect to the server and perform the handshake.
+ *
+ *   wsUrl             string — REQUIRED. WebSocket URL of the daffi Service or
+ *                              Router, e.g. "ws://127.0.0.1:5000".  Use
+ *                              ``wss://`` (and ``tls=True`` in Python) to
+ *                              encrypt and authenticate the channel.
+ *
  *   options.authToken string — Shared secret for a server started with
  *                              ``auth_token=``.  Anyone who can read this
  *                              page can read it, so it only keeps out
  *                              clients that were never given the page.
- *
- * ─────────────────────────────────────────────────────────────────────────────
- * client.connect() → Promise<Connection>
- * ─────────────────────────────────────────────────────────────────────────────
- *   Connect to the server and perform the handshake.  Use ``wss://`` in
- *   ``wsUrl`` (and run the Python backend with ``tls=True``) to encrypt and
- *   authenticate the channel — no application-level secret is required.
+ *                              Requires an explicit clientName.
  *
  * ─────────────────────────────────────────────────────────────────────────────
  * client.addEventHandler(fn)
@@ -79,70 +85,65 @@
  *     { type: "connected" | "disconnected" | "evicted", member: string }
  *
  *   "evicted" fires when this client is displaced by a new connection with the
- *   same app_name (last-connection-wins).  Autoreconnect is suppressed for this
+ *   same client name (last-connection-wins).  Autoreconnect is suppressed for this
  *   event — the client is closed intentionally.
  *
  *   Example:
  *     client.addEventHandler(e => console.log(e.type, e.member));
  *
  * ─────────────────────────────────────────────────────────────────────────────
- * Connection methods  (returned by client.connect())
+ * Connection  (returned by client.connect())
  * ─────────────────────────────────────────────────────────────────────────────
  *
- *   conn.rpc(options) → Proxy
- *     Call a single remote function and await the result.
- *     Returns a Proxy — call any method name on it to issue the RPC.
+ *   Every call names the service first; the method is called on what it returns.
+ *   Options of all calls:
  *
- *     options.receiver  string         — Pin call to a specific peer name.
- *                                        Omit to let the server pick any peer.
- *     options.timeout   number (ms)    — Reject if no reply within this time.
+ *     options.timeout   number (ms)    — Reject if no reply within this time
+ *                                        (ignored by the *_nowait calls).
  *     options.serde     string|number  — Serialisation format (see SERDE below).
  *
- *   conn.rpc_nowait(options) → Proxy
- *     Fire-and-forget: send the call, do not wait for a result.
- *     Same options as rpc() except timeout is ignored.
+ *   conn.rpc(serviceName, options?)
+ *     Call one running copy of the service and await the result.  If several
+ *     copies run, they take turns (round-robin).
+ *       const user = await conn.rpc("users").get_user(1);
  *
- *   conn.cast(options) → Proxy
- *     Broadcast to EVERY connected peer that exposes the method.
- *     Awaits all results and returns { workerName: result, … }.
+ *   conn.rpc_nowait(serviceName, options?)
+ *     The same, but do not wait for a result.
  *
- *     options.receiver  string|string[] — Restrict broadcast to these peer names.
- *     options.timeout   number (ms)     — Per-peer timeout.
- *     options.serde     string|number   — Serialisation format (see SERDE below).
+ *   conn.broadcast(serviceName, options?)
+ *     Call EVERY running copy of the service, and no other service.  Awaits
+ *     all results and returns { copyId: result, … }; the ids are generated.
  *
- *   conn.cast_nowait(options) → Proxy
- *     Fire-and-forget broadcast to all matching peers.  No result.
- *     Same options as cast() except timeout is ignored.
+ *   conn.broadcast_nowait(serviceName, options?)
+ *     The same, but do not wait for results.
  *
- *   conn.stream(options) → Promise (async, blocking per chunk)
- *     Iterates an iterable and awaits the remote ack for each chunk before
- *     sending the next one.  Provides natural backpressure.
- *     Default serde: "raw".  Returns a Promise resolving when all chunks are sent.
- *       await conn.stream({ serde: "raw" }).receive_chunk([buf1, buf2]);
+ *   conn.stream(serviceName, options?)
+ *     Send an iterable chunk by chunk, awaiting the ack of each one.  All
+ *     chunks go to the same copy of the service.  Default serde: "raw".
+ *       await conn.stream("files").receive_chunk([buf1, buf2]);
  *
- *   conn.stream_nowait(options) → void (fire-and-forget per chunk)
- *     Iterates an iterable and sends each chunk without waiting for a reply.
- *     No backpressure — producer can outpace consumer.
- *     Default serde: "raw".
- *       conn.stream_nowait({ serde: "raw" }).receive_chunk([buf1, buf2]);
+ *   conn.stream_nowait(serviceName, options?)
+ *     The same without waiting for acks, so chunks can pile up.
  *
- *   conn.waitForMembers(members, options?) → Promise<void>
- *     Block (async) until all listed peer names are visible in the network.
- *     Use this to synchronise a multi-worker scenario before issuing calls
- *     that depend on specific peers being online.
+ *   conn.bind(serviceName) → BindedConnection
+ *     The same six calls without the service name:
+ *       const users = conn.bind("users");
+ *       await users.rpc({ timeout: 5000 }).get_user(1);
  *
- *     members               string | string[]  — peer name(s) to wait for.
+ *   conn.waitForServices(services, options?) → Promise<void>
+ *     Wait until every named service is offered by a connected node.
+ *
+ *     services              string | string[]  — service name(s) to wait for.
  *     options.timeout       number (ms) | null — max wait; null = forever.
- *     options.interval      number (ms)        — poll interval. Default: 1000.
+ *     options.interval      number (ms)        — poll interval. Default: 200.
  *
  *     Example:
- *       await conn.waitForMembers('python-worker');
- *       await conn.waitForMembers(['w1', 'w2'], { timeout: 30000 });
+ *       await conn.waitForServices(['users', 'orders'], { timeout: 30000 });
  *
  * ─────────────────────────────────────────────────────────────────────────────
  * SERDE — serialisation formats
  * ─────────────────────────────────────────────────────────────────────────────
- *   "msgpack" | 3  — MessagePack (default).  Compact binary; works with
+ *   "msgpack" | 3  — MessagePack (default for calls).  Compact binary; works with
  *                    JSON-serialisable values plus Uint8Array / bytes.
  *                    Encoder and decoder are built into this file.
  *
@@ -150,8 +151,8 @@
  *
  *   "raw"     | 0  — OPAQUE / raw bytes.  Pass a single Uint8Array or string;
  *                    receive a Uint8Array (or parsed JSON if the bytes happen
- *                    to be valid JSON).  Use when the Python side is decorated
- *                    with @callback and expects bytes.
+ *                    to be valid JSON).  Use when the Python method expects
+ *                    bytes.
  *
  *   Note: PICKLE (2) is Python-only and is not supported in the JS client.
  */
@@ -373,14 +374,17 @@ const _mp = (() => {
 
 function _generateClientName() {
     // location.hostname → bare host only ("localhost", "example.com"), no port/protocol.
-    const host = (typeof location !== 'undefined' && location.hostname) ? location.hostname : 'browser';
+    let host = (typeof location !== 'undefined' && location.hostname) ? location.hostname : 'browser';
     const bytes = new Uint32Array(1);
     if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
         crypto.getRandomValues(bytes);
     } else {
         bytes[0] = (Math.random() * 0x100000000) >>> 0;
     }
-    return `${host}-0x${bytes[0].toString(16).padStart(8, '0')}`;
+    const suffix = `-0x${bytes[0].toString(16).padStart(8, '0')}`;
+    // The handshake refuses a name longer than 64 bytes.
+    if (host.length + suffix.length > 64) host = host.slice(0, 64 - suffix.length);
+    return host + suffix;
 }
 
 // Build an ordered list of candidate URLs to probe for app.wasm.
@@ -451,23 +455,27 @@ async function _loadWasm() {
         `Tip: run  python3 js-client/serve.py  from the project root.`);
 }
 
-function DaffiClient(name, options) {
-    // Allow DaffiClient(options) — name omitted entirely.
-    if (name !== null && typeof name === 'object') { options = name; name = undefined; }
-    options = options || {};
-    if (!options.wsUrl) throw new Error(
-        '[daffi] options.wsUrl is required — there is no default. ' +
-        'Pass the WebSocket URL explicitly, e.g. { wsUrl: "ws://127.0.0.1:5000" }.'
-    );
-    if (options.authToken && (name === undefined || name === null || name === '')) {
-        throw new Error('[daffi] options.authToken requires an explicit client name');
+function _serdeId(serde) {
+    switch (serde) {
+        case 'json':    case 1: return 1;
+        case 'raw':     case 0: return 0;
+        case 'msgpack': case 3: return 3;
+        default: throw new Error(`Unknown serde "${serde}". Use "json", "raw", or "msgpack".`);
     }
-    this.name           = name || _generateClientName();
-    this.wsUrl          = options.wsUrl;
+}
+
+function DaffiClient(clientName, options) {
+    // Allow DaffiClient(options) — clientName omitted entirely.
+    if (clientName !== null && typeof clientName === 'object') { options = clientName; clientName = undefined; }
+    options = options || {};
+    this.clientName     = clientName || _generateClientName();
+    this.wsUrl          = null;  // set by connect()
     this.wasmPath       = _WASM_CANDIDATES[0];  // informational; actual load probes all candidates
     this.autoreconnect  = options.autoreconnect  || false;
     this.reconnectDelay = options.reconnectDelay != null ? options.reconnectDelay : 2000;
-    this.authToken      = options.authToken || '';
+    this.authToken      = '';    // set by connect()
+    const _named        = Boolean(clientName);
+    this.serde          = options.serde != null ? _serdeId(options.serde) : null;
     // uuid → waiter of a call still expecting its reply.  A reply with no
     // waiter (its call timed out, or nobody made it) is dropped, never kept.
     this.pendingMessages = {};
@@ -621,11 +629,11 @@ function DaffiClient(name, options) {
                         }
                     } else if (event.type === 'evicted') {
                         // This client was evicted — a new connection with the same
-                        // app_name took over its slot.  Do not autoreconnect; surface
+                        // client name took over its slot.  Do not autoreconnect; surface
                         // the error to all in-flight callers and close intentionally.
                         _intentionalClose = true;
                         self.closed = true;
-                        const msg = `Evicted: a new connection with app_name "${self.name}" took over this slot.`;
+                        const msg = `Evicted: a new connection with client name "${self.clientName}" took over this slot.`;
                         _rejectAllPending(msg);
                         if (_socket) _socket.close();
                     }
@@ -693,12 +701,23 @@ function DaffiClient(name, options) {
         return _membersCache;
     };
 
-    const _castTargets = (prop, filter) => _fetchMembers().filter(m => {
-        if (!m.methods) return false;
-        if (m.name === self.name) return false;
-        if (!m.methods.includes(prop)) return false;
-        return filter ? filter.includes(m.name) : true;
-    });
+    /** Names of the connected nodes that offer `method` (a full name). */
+    const _nodesOffering = (method) => _fetchMembers()
+        .filter(m => m.name !== self.clientName && m.methods && m.methods.includes(method))
+        .map(m => m.name);
+
+    // method → turns taken.  Each method has its own: the one counter in wasm
+    // would skip copies when calls to other services come in between.
+    const _turns = new Map();
+
+    /** The copy of the service whose turn it is, or '' if there is no choice. */
+    const _nextNode = (method) => {
+        const nodes = _nodesOffering(method);
+        if (nodes.length < 2) return '';
+        const turn = _turns.get(method) || 0;
+        _turns.set(method, turn + 1);
+        return nodes[turn % nodes.length];
+    };
 
     const _scheduleReconnect = () => {
         if (_intentionalClose || !self.autoreconnect) return;
@@ -720,6 +739,8 @@ function DaffiClient(name, options) {
         }, delay);
     };
 
+    /** Sends to one node: `receiver`, or if that is '' the one wasm picks for
+     *  the first message.  Later messages follow it. */
     class Handler {
         constructor(receiver, timeout, serde, returnResult) {
             this.receiver     = receiver;
@@ -763,102 +784,105 @@ function DaffiClient(name, options) {
             freeSendResult(msgPtr);
             if (_sendFailed) throw new Error('Connection is closed');
 
+            this.receiver = actualReceiver;
             if (!this.returnResult) return null;
             const reply = _expect(uuid, this.timeout, actualReceiver);
             // JSON payload is {args:[result], kwargs:{}} — unwrap args[0]
             return (isJsonFlag && this.serde === 1) ? reply.then(raw => raw.args[0]) : reply;
         }
-
-        get(target, prop) {
-            const handler = this;
-            return async (...args) => handler.send(prop, args);
-        }
     }
 
-    // Connection does NOT store connNum — it always reads self.connNum so that
+    const _iterate = (value) =>
+        (value != null && typeof value[Symbol.iterator] === 'function') ? value : [value];
+
+    const _pickSerde = (given, fallback) => {
+        if (given != null) return _serdeId(given);
+        return self.serde !== null ? self.serde : _serdeId(fallback);
+    };
+
+    /** An object on which every property is a method of the service; calling
+     *  it runs `call(fullName, args)`. */
+    const _methods = (serviceName, call) => {
+        if (typeof serviceName !== 'string' || !serviceName) {
+            throw new Error('serviceName must be a non-empty string');
+        }
+        if (self.closed) throw new Error('Connection is closed');
+        return new Proxy({}, {
+            get(_, method) {
+                // `await` looks for `then` on whatever it is given.
+                if (typeof method !== 'string' || method === 'then') return undefined;
+                return (...args) => call(`${serviceName}.${method}`, args);
+            },
+        });
+    };
+
+    // Connection does NOT store connNum — calls always read self.connNum so that
     // a transparent reconnect is invisible to existing Connection objects.
+    // Every call is described at the top of this file.
     class Connection {
-        _serde(opt) {
-            if (opt == null) opt = 'msgpack';
-            switch (opt) {
-                case 'json':    case 1: return 1;
-                case 'raw':     case 0: return 0;
-                case 'msgpack': case 3: return 3;
-                default: throw new Error(`Unknown serde "${opt}". Use "json", "raw", or "msgpack".`);
-            }
+        rpc(serviceName, options) {
+            const { timeout = null, serde } = options || {};
+            const format = _pickSerde(serde, 'msgpack');
+            return _methods(serviceName, async (method, args) => {
+                _ensureOpen();
+                return new Handler(_nextNode(method), timeout, format, true).send(method, args);
+            });
         }
 
-        /** RPC call — returns a Promise with the result. */
-        rpc(options) {
-            if (self.closed) throw new Error('Connection is closed');
-            options = options || {};
-            return new Proxy({}, new Handler(
-                options.receiver || '',
-                options.timeout  || null,
-                this._serde(options.serde),
-                true,
-            ));
+        /** The Promise has no result; it is rejected if the call cannot be sent. */
+        rpc_nowait(serviceName, options) {
+            const format = _pickSerde((options || {}).serde, 'msgpack');
+            return _methods(serviceName, async (method, args) => {
+                _ensureOpen();
+                return new Handler(_nextNode(method), null, format, false).send(method, args);
+            });
         }
 
-        /** Fire-and-forget — returns immediately, no result. */
-        rpc_nowait(options) {
-            if (self.closed) throw new Error('Connection is closed');
-            options = options || {};
-            return new Proxy({}, new Handler(
-                options.receiver || '',
-                null,
-                this._serde(options.serde),
-                false,
-            ));
+        broadcast(serviceName, options) {
+            const { timeout = null, serde } = options || {};
+            const format = _pickSerde(serde, 'msgpack');
+            return _methods(serviceName, async (method, args) => {
+                _ensureOpen();
+                const nodes = _nodesOffering(method);
+                if (nodes.length === 0) throw new Error(`No connected node offers "${method}"`);
+                return Object.fromEntries(await Promise.all(nodes.map(async (node) =>
+                    [node, await new Handler(node, timeout, format, true).send(method, args)])));
+            });
         }
 
-        /**
-         * Blocking stream — iterate an iterable and await the remote ack for each
-         * chunk before sending the next one.  Provides natural backpressure.
-         * Default serde: "raw" (OPAQUE).
-         */
-        stream(options) {
-            if (self.closed) throw new Error('Connection is closed');
-            options = options || {};
-            const serde    = this._serde(options.serde != null ? options.serde : 'raw');
-            const timeout  = options.timeout || null;
-            const receiver = options.receiver || '';
-            return new Proxy({}, {
-                get(_, funcName) {
-                    return async function(gen) {
-                        const chunks = (gen != null && typeof gen[Symbol.iterator] === 'function')
-                            ? gen : [gen];
-                        const h = new Handler(receiver, timeout, serde, true);
-                        for (const chunk of chunks) {
-                            await h.send(funcName, [chunk]);
-                        }
-                    };
+        /** Throws if a call cannot be sent. */
+        broadcast_nowait(serviceName, options) {
+            const format = _pickSerde((options || {}).serde, 'msgpack');
+            return _methods(serviceName, (method, args) => {
+                _ensureOpen();
+                for (const node of _nodesOffering(method)) {
+                    new Handler(node, null, format, false).send(method, args);
                 }
             });
         }
 
-        /**
-         * Fire-and-forget stream — iterate an iterable and send each chunk without
-         * waiting for a reply.  No backpressure.  Throws if a chunk cannot be sent.
-         * Default serde: "raw" (OPAQUE).
-         */
-        stream_nowait(options) {
-            if (self.closed) throw new Error('Connection is closed');
-            options = options || {};
-            const serde    = this._serde(options.serde != null ? options.serde : 'raw');
-            const receiver = options.receiver || '';
-            return new Proxy({}, {
-                get(_, funcName) {
-                    return function(gen) {
-                        const chunks = (gen != null && typeof gen[Symbol.iterator] === 'function')
-                            ? gen : [gen];
-                        const h = new Handler(receiver, null, serde, false);
-                        for (const chunk of chunks) {
-                            h.send(funcName, [chunk]);
-                        }
-                    };
-                }
+        stream(serviceName, options) {
+            const { timeout = null, serde } = options || {};
+            const format = _pickSerde(serde, 'raw');
+            return _methods(serviceName, async (method, [chunks]) => {
+                _ensureOpen();
+                const h = new Handler(_nextNode(method), timeout, format, true);
+                for (const chunk of _iterate(chunks)) await h.send(method, [chunk]);
             });
+        }
+
+        /** Throws if a chunk cannot be sent. */
+        stream_nowait(serviceName, options) {
+            const format = _pickSerde((options || {}).serde, 'raw');
+            return _methods(serviceName, (method, [chunks]) => {
+                _ensureOpen();
+                const h = new Handler(_nextNode(method), null, format, false);
+                for (const chunk of _iterate(chunks)) h.send(method, [chunk]);
+            });
+        }
+
+        bind(serviceName) {
+            return new BindedConnection(this, serviceName);
         }
 
         /**
@@ -869,110 +893,43 @@ function DaffiClient(name, options) {
             return _fetchMembers();
         }
 
-        /**
-         * Broadcast a call to every connected peer that exposes the requested
-         * method and collect all results.
-         *
-         * Returns a Promise resolving to { receiverName: result, ... }.
-         */
-        cast(options) {
-            if (self.closed) throw new Error('Connection is closed');
+        /** Wait until every named service is offered by a connected node. */
+        async waitForServices(services, options) {
             options = options || {};
-            const serde   = this._serde(options.serde);
-            const timeout = options.timeout || null;
-            const filter  = options.receiver
-                ? (Array.isArray(options.receiver) ? options.receiver : [options.receiver])
-                : null;
-
-            return new Proxy({}, {
-                get(_, prop) {
-                    return async (...args) => {
-                        _ensureOpen();
-                        const targets = _castTargets(prop, filter);
-                        if (targets.length === 0) throw new Error(`No connected peer exposes "${prop}"`);
-                        const results = await Promise.all(
-                            targets.map(async (m) => {
-                                const h = new Handler(m.name, timeout, serde, true);
-                                const result = await h.send(prop, args);
-                                return [m.name, result];
-                            })
-                        );
-                        return Object.fromEntries(results);
-                    };
-                },
-            });
-        }
-
-        /**
-         * Fire-and-forget broadcast — send to all peers that expose the method,
-         * do not wait for any results.  Throws if a call cannot be sent.
-         */
-        cast_nowait(options) {
-            if (self.closed) throw new Error('Connection is closed');
-            options = options || {};
-            const serde  = this._serde(options.serde);
-            const filter = options.receiver
-                ? (Array.isArray(options.receiver) ? options.receiver : [options.receiver])
-                : null;
-
-            return new Proxy({}, {
-                get(_, prop) {
-                    return (...args) => {
-                        _ensureOpen();
-                        for (const m of _castTargets(prop, filter)) {
-                            new Handler(m.name, null, serde, false).send(prop, args);
-                        }
-                    };
-                },
-            });
-        }
-
-        /**
-         * Wait until all requested members are visible in the network.
-         *
-         * Returns a Promise that resolves once every listed peer name appears
-         * in the ChannelsMapper.  Use this to synchronise a multi-worker
-         * scenario before issuing RPC calls that require specific peers to be
-         * online.
-         *
-         * @param {string|string[]} members     Peer name or array of peer names to wait for.
-         * @param {object}          [options]
-         * @param {number|null}     [options.timeout=null]   Max wait in ms (null = forever).
-         * @param {number}          [options.interval=1000]  Poll interval in ms.
-         * @returns {Promise<void>} Resolves when all peers are visible.
-         *
-         * @example
-         * const conn = await client.connect();
-         *
-         * // Wait for a single worker before calling it.
-         * await conn.waitForMembers('python-worker');
-         * const result = await conn.rpc({ receiver: 'python-worker' }).add(1, 2);
-         *
-         * // Wait for multiple workers with a 30-second deadline.
-         * await conn.waitForMembers(['worker-1', 'worker-2'], { timeout: 30000 });
-         */
-        async waitForMembers(members, options) {
-            if (self.closed) throw new Error('Connection is closed');
-            if (!Array.isArray(members)) members = [members];
-            options = options || {};
+            const wanted   = Array.isArray(services) ? services : [services];
             const timeout  = options.timeout  != null ? options.timeout  : null;
-            const interval = options.interval != null ? options.interval : 1000;
+            const interval = options.interval != null ? options.interval : 200;
             const deadline = timeout !== null ? Date.now() + timeout : null;
-            const needed   = new Set(members);
-
             while (true) {
                 if (self.closed) throw new Error('Connection is closed');
-                const current = new Set(this._members().map(m => m.name));
-                if ([...needed].every(n => current.has(n))) return;
+                const offered = this._members().flatMap(m => m.methods || []);
+                const missing = wanted.filter(
+                    name => !offered.some(method => method.slice(0, method.lastIndexOf('.')) === name));
+                if (missing.length === 0) return;
                 if (deadline !== null && Date.now() >= deadline) {
-                    const missing = [...needed].filter(n => !current.has(n));
-                    throw new Error(
-                        `Timed out waiting for members: ${missing.join(', ')}`
-                    );
+                    throw new Error(`Timed out waiting for services: ${missing.join(', ')}`);
                 }
                 await new Promise(r => setTimeout(r, interval));
             }
         }
+    }
+
+    /** A connection bound to one service, see conn.bind(). */
+    class BindedConnection {
+        constructor(conn, serviceName) {
+            if (typeof serviceName !== 'string' || !serviceName) {
+                throw new Error('serviceName must be a non-empty string');
+            }
+            this._conn = conn;
+            this.serviceName = serviceName;
+        }
+
+        rpc(options)              { return this._conn.rpc(this.serviceName, options); }
+        rpc_nowait(options)       { return this._conn.rpc_nowait(this.serviceName, options); }
+        broadcast(options)        { return this._conn.broadcast(this.serviceName, options); }
+        broadcast_nowait(options) { return this._conn.broadcast_nowait(this.serviceName, options); }
+        stream(options)           { return this._conn.stream(this.serviceName, options); }
+        stream_nowait(options)    { return this._conn.stream_nowait(this.serviceName, options); }
     }
 
     /** Stop listening to `ws` and close it.  A socket given up on must not
@@ -1057,7 +1014,7 @@ function DaffiClient(name, options) {
             }
             const token = self.authToken ? _encodeString(self.authToken) : [0, 0];
             // Numeric exports return -1 on failure.
-            const connNum = initClient(..._encodeString(self.name), ...token);
+            const connNum = initClient(..._encodeString(self.clientName), ...token);
             if (connNum < 0) throw _wasmError();
             self.connNum  = connNum;
             const hsUuid  = sendHandshake(connNum);
@@ -1066,7 +1023,7 @@ function DaffiClient(name, options) {
             if (ws !== _socket) throw new Error('Connection attempt superseded');
             ws.onclose = () => _onLost(ws);
             self.closed = false;
-            console.log(`[daffi] "${self.name}" connected. type: ${hsResult.meta.type}`);
+            console.log(`[daffi] "${self.clientName}" connected. type: ${hsResult.meta.type}`);
             _reconnectAttempt = 0; // reset counter on success
             return new Connection();
         } catch (err) {
@@ -1081,8 +1038,17 @@ function DaffiClient(name, options) {
 
     // ── Public API ────────────────────────────────────────────────────────────
 
-    /** Connect to the server and return a Connection. */
-    this.connect = async () => {
+    /** Connect to the server at `wsUrl` and return a Connection. */
+    this.connect = async (wsUrl, options) => {
+        const { authToken = '' } = options || {};
+        if (typeof wsUrl !== 'string' || !wsUrl) {
+            throw new Error('[daffi] connect() needs the WebSocket URL, e.g. "ws://127.0.0.1:5000"');
+        }
+        if (authToken && !_named) {
+            throw new Error('[daffi] options.authToken requires an explicit client name');
+        }
+        self.wsUrl     = wsUrl;
+        self.authToken = authToken;
         _intentionalClose = false;
         _epoch += 1;
         return _connectSocket();

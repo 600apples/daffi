@@ -8,8 +8,7 @@ Run 1_service.py first.
 """
 
 import json
-from daffi import Client, TCPTransport
-from daffi import SerdeFormat, TCPTransport
+from daffi import Client, SerdeFormat, TCPTransport
 
 PAYLOAD = {
     "event": "user_login",
@@ -22,10 +21,10 @@ if __name__ == "__main__":
     # Serialise to bytes before sending — OPAQUE does not do this for you.
     raw = json.dumps(PAYLOAD).encode("utf-8")
 
-    client = Client(app_name="opaque-client", transport=TCPTransport("0.0.0.0", 5006))
-    conn = client.connect()
+    client = Client(client_name="opaque-client", serde=SerdeFormat.OPAQUE)
+    conn = client.connect(TCPTransport("127.0.0.1", 5006))
 
-    rpc = conn.rpc(timeout=5, serde=SerdeFormat.OPAQUE)
+    rpc = conn.rpc("messages", timeout=5)
     response = rpc.echo_raw(raw)
 
     print(f"echoed back {len(response)} bytes")

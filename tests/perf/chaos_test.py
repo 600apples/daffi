@@ -4,10 +4,13 @@ daffi chaos test — randomised RPC stress test (default 30 minutes).
 Topology
 --------
   Router  (1 subprocess, permanent)
-  ├── Worker-0..W-1   (W subprocesses, Client + @callback: worker_echo/add/ping)
-  └── CallerThread-0..N-1  (in-process, random rpc/rpc_nowait/cast/cast_nowait)
+  ├── Node-0..W-1     (W subprocesses, each a ServiceGroup of two services with
+  │                    echo/add/ping: a copy of ``chaos-shared`` and its own
+  │                    ``chaos-node-<i>``)
+  └── CallerThread-0..N-1  (in-process, random
+                            rpc/rpc_nowait/broadcast/broadcast_nowait)
 
-  Service-0..S-1  (S subprocesses, Service + @callback: svc_echo/svc_double)
+  Service-0..S-1  (S subprocesses, one Service each: svc_echo/svc_double)
   └── ServiceCallerThread-0..M-1  (in-process, random rpc/rpc_nowait)
 
 All caller threads share a global stop event.  On the first unexpected error
@@ -45,21 +48,22 @@ from queue import Empty, Queue
 # ─── tunables (overridden by CLI args before threads start) ──────────────────
 
 DURATION = 30 * 60  # seconds (default 30 min)
-N_WORKERS = 3  # worker subprocesses (router topology)
+N_NODES = 3  # service subprocesses (router topology)
 N_SERVICES = 2  # service subprocesses (direct topology)
-N_ROUTER_CALLERS = 8  # in-process threads calling workers via router
+N_ROUTER_CALLERS = 8  # in-process threads calling services via router
 N_SERVICE_CALLERS = 4  # in-process threads calling services directly
 CALL_TIMEOUT = 10.0  # RPC timeout for blocking calls
 RECONNECT_EVERY = 500  # reconnect after this many calls per thread
 REPORT_INTERVAL = 10.0  # stats print interval (seconds)
 HOST = "127.0.0.1"
+SHARED = "chaos-shared"  # the service every routed node runs a copy of
 
 # rpc mode weights — (mode, weight); must sum to 100
 _MODE_TABLE = [
     ("rpc", 40),
     ("rpc_nowait", 20),
-    ("cast", 20),
-    ("cast_nowait", 20),
+    ("broadcast", 20),
+    ("broadcast_nowait", 20),
 ]
 _MODES = [m for m, _ in _MODE_TABLE]
 _WEIGHTS = [w for _, w in _MODE_TABLE]
@@ -108,13 +112,6 @@ def _silence(runtime: str) -> None:
     from daffi import dfcore
 
     dfcore.setRuntime(runtime)
-    try:
-        from daffi.registry._executor_registry import EXECUTOR_REGISTRY
-
-        EXECUTOR_REGISTRY.subscribers.clear()
-        EXECUTOR_REGISTRY.registry.clear()
-    except Exception:
-        pass
 
 
 def _quiet_kill(proc: mp.Process, timeout: float = 5.0) -> None:
@@ -133,18 +130,14 @@ def _quiet_kill(proc: mp.Process, timeout: float = 5.0) -> None:
     proc.join(timeout=timeout)
 
 
-def _probe_wait(port: int, members: set[str], timeout: float = 30.0) -> None:
-    """Open a throw-away client, wait for *members*, disconnect."""
+def _probe_wait(port: int, services: list[str], timeout: float = 30.0) -> None:
+    """Open a throw-away client, wait for *services*, disconnect."""
     from daffi import Client, TCPTransport
 
-    c = Client(
-        app_name=f"chaos-probe-{os.getpid()}-{id(members)}",
-        transport=TCPTransport(HOST, port),
-        runtime=active_runtime(),
-    )
-    conn = c.connect()
+    c = Client()
+    conn = c.connect(TCPTransport(HOST, port), runtime=active_runtime())
     try:
-        conn.wait_for_members(*members, timeout=timeout)
+        conn.wait_for_services(*services, timeout=timeout)
     finally:
         c.stop()
 
@@ -156,176 +149,156 @@ def _proc_router(runtime: str, port: int) -> None:
     _silence(runtime)
     from daffi import Router, TCPTransport
 
-    r = Router(
-        app_name="chaos-router", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    r.start()
+    r = Router()
+    r.start(TCPTransport(HOST, port), runtime=runtime)
     r.join()
 
 
-def _proc_worker(runtime: str, port: int, worker_id: int) -> None:
-    """Client-worker subprocess: registers callbacks and keeps running."""
+def _proc_node(runtime: str, port: int, node_id: int) -> None:
+    """Routed subprocess: a copy of the shared service and one of its own."""
     _silence(runtime)
-    import time as _t
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, ServiceGroup, TCPTransport
 
-    @callback
-    def worker_echo(payload: bytes) -> bytes:
+    def echo(payload: bytes) -> bytes:
         return payload
 
-    @callback
-    def worker_add(a: int, b: int) -> int:
+    def add(a: int, b: int) -> int:
         return a + b
 
-    @callback
-    def worker_ping() -> str:
+    def ping() -> str:
         return "pong"
 
-    client = Client(
-        app_name=f"chaos-worker-{worker_id}",
-        workers=4,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
+    methods = [echo, add, ping]
+    group = ServiceGroup(
+        Service(SHARED, callbacks=methods),
+        Service(f"chaos-node-{node_id}", callbacks=methods),
     )
-    client.connect()
-    try:
-        while True:
-            _t.sleep(1)
-    except (KeyboardInterrupt, SystemExit):
-        pass
-    finally:
-        client.stop()
+    group.connect_to_router(TCPTransport(HOST, port), workers=4, runtime=runtime)
+    group.join()
 
 
 def _proc_service(runtime: str, port: int, service_id: int) -> None:
     _silence(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(f"chaos-service-{service_id}")
+
+    @svc.callback
     def svc_echo(payload: bytes) -> bytes:
         return payload
 
-    @callback
+    @svc.callback
     def svc_double(n: int) -> int:
         return n * 2
 
-    svc = Service(
-        app_name=f"chaos-service-{service_id}",
-        workers=4,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), workers=4, runtime=runtime)
     svc.join()
 
 
 # ─── RPC action helpers (called from within caller threads) ───────────────────
 
 
-def _do_rpc(conn, rng: random.Random, worker_names: list[str]) -> None:
-    method = rng.choice(("worker_echo", "worker_add", "worker_ping"))
-    receiver = rng.choice(worker_names) if rng.random() < 0.5 else None
-    kwargs = {"timeout": CALL_TIMEOUT}
-    if receiver:
-        kwargs["receiver"] = receiver
-    proxy = conn.rpc(**kwargs)
+def _do_rpc(conn, rng: random.Random, node_services: list[str]) -> None:
+    method = rng.choice(("echo", "add", "ping"))
+    # Half of the calls go to one certain node, the others take turns.
+    service = rng.choice(node_services) if rng.random() < 0.5 else SHARED
+    proxy = conn.rpc(service, timeout=CALL_TIMEOUT)
 
-    if method == "worker_echo":
+    if method == "echo":
         payload = bytes(rng.getrandbits(8) for _ in range(rng.randint(10, 200)))
-        result = proxy.worker_echo(payload)
+        result = proxy.echo(payload)
         if result != payload:
             raise AssertionError(
-                f"worker_echo: result mismatch (got {len(result)} bytes, "
+                f"echo: result mismatch (got {len(result)} bytes, "
                 f"expected {len(payload)} bytes)"
             )
-    elif method == "worker_add":
+    elif method == "add":
         a, b = rng.randint(0, 10_000), rng.randint(0, 10_000)
-        result = proxy.worker_add(a, b)
+        result = proxy.add(a, b)
         if result != a + b:
-            raise AssertionError(f"worker_add({a},{b}): expected {a+b}, got {result!r}")
+            raise AssertionError(f"add({a},{b}): expected {a+b}, got {result!r}")
     else:
-        result = proxy.worker_ping()
+        result = proxy.ping()
         if result != "pong":
-            raise AssertionError(f"worker_ping: expected 'pong', got {result!r}")
+            raise AssertionError(f"ping: expected 'pong', got {result!r}")
 
 
-def _do_rpc_nowait(conn, rng: random.Random, worker_names: list[str]) -> None:
-    method = rng.choice(("worker_echo", "worker_add", "worker_ping"))
-    receiver = rng.choice(worker_names) if rng.random() < 0.5 else None
-    kwargs = {"receiver": receiver} if receiver else {}
-    proxy = conn.rpc_nowait(**kwargs)
+def _do_rpc_nowait(conn, rng: random.Random, node_services: list[str]) -> None:
+    method = rng.choice(("echo", "add", "ping"))
+    service = rng.choice(node_services) if rng.random() < 0.5 else SHARED
+    proxy = conn.rpc_nowait(service)
 
-    if method == "worker_echo":
-        proxy.worker_echo(bytes(rng.getrandbits(8) for _ in range(rng.randint(1, 50))))
-    elif method == "worker_add":
-        proxy.worker_add(rng.randint(0, 100), rng.randint(0, 100))
+    if method == "echo":
+        proxy.echo(bytes(rng.getrandbits(8) for _ in range(rng.randint(1, 50))))
+    elif method == "add":
+        proxy.add(rng.randint(0, 100), rng.randint(0, 100))
     else:
-        proxy.worker_ping()
+        proxy.ping()
 
 
-def _do_cast(conn, rng: random.Random, n_workers: int) -> None:
-    method = rng.choice(("worker_echo", "worker_add", "worker_ping"))
-    proxy = conn.cast(timeout=CALL_TIMEOUT)
+def _do_broadcast(conn, rng: random.Random, n_nodes: int) -> None:
+    method = rng.choice(("echo", "add", "ping"))
+    proxy = conn.broadcast(SHARED, timeout=CALL_TIMEOUT)
 
-    if method == "worker_echo":
+    if method == "echo":
         payload = bytes(rng.getrandbits(8) for _ in range(rng.randint(10, 100)))
-        results = proxy.worker_echo(payload)
-        if len(results) != n_workers:
+        results = proxy.echo(payload)
+        if len(results) != n_nodes:
             raise AssertionError(
-                f"cast worker_echo: expected {n_workers} results, got {len(results)}"
+                f"broadcast echo: expected {n_nodes} results, got {len(results)}"
             )
         for name, val in results.items():
             if isinstance(val, Exception):
                 raise AssertionError(
-                    f"cast worker_echo from {name!r} raised: {val}"
+                    f"broadcast echo from {name!r} raised: {val}"
                 ) from val
             if val != payload:
                 raise AssertionError(
-                    f"cast worker_echo from {name!r}: result mismatch "
+                    f"broadcast echo from {name!r}: result mismatch "
                     f"(got {len(val)} bytes, expected {len(payload)} bytes)"
                 )
-    elif method == "worker_add":
+    elif method == "add":
         a, b = rng.randint(0, 1000), rng.randint(0, 1000)
-        results = proxy.worker_add(a, b)
-        if len(results) != n_workers:
+        results = proxy.add(a, b)
+        if len(results) != n_nodes:
             raise AssertionError(
-                f"cast worker_add: expected {n_workers} results, got {len(results)}"
+                f"broadcast add: expected {n_nodes} results, got {len(results)}"
             )
         for name, val in results.items():
             if isinstance(val, Exception):
                 raise AssertionError(
-                    f"cast worker_add from {name!r} raised: {val}"
+                    f"broadcast add from {name!r} raised: {val}"
                 ) from val
             if val != a + b:
                 raise AssertionError(
-                    f"cast worker_add({a},{b}) from {name!r}: expected {a+b}, got {val!r}"
+                    f"broadcast add({a},{b}) from {name!r}: expected {a+b}, got {val!r}"
                 )
     else:
-        results = proxy.worker_ping()
-        if len(results) != n_workers:
+        results = proxy.ping()
+        if len(results) != n_nodes:
             raise AssertionError(
-                f"cast worker_ping: expected {n_workers} results, got {len(results)}"
+                f"broadcast ping: expected {n_nodes} results, got {len(results)}"
             )
         for name, val in results.items():
             if isinstance(val, Exception):
                 raise AssertionError(
-                    f"cast worker_ping from {name!r} raised: {val}"
+                    f"broadcast ping from {name!r} raised: {val}"
                 ) from val
             if val != "pong":
                 raise AssertionError(
-                    f"cast worker_ping from {name!r}: expected 'pong', got {val!r}"
+                    f"broadcast ping from {name!r}: expected 'pong', got {val!r}"
                 )
 
 
-def _do_cast_nowait(conn, rng: random.Random) -> None:
-    method = rng.choice(("worker_echo", "worker_add", "worker_ping"))
-    proxy = conn.cast_nowait()
-    if method == "worker_echo":
-        proxy.worker_echo(bytes(rng.getrandbits(8) for _ in range(rng.randint(1, 50))))
-    elif method == "worker_add":
-        proxy.worker_add(rng.randint(0, 100), rng.randint(0, 100))
+def _do_broadcast_nowait(conn, rng: random.Random) -> None:
+    method = rng.choice(("echo", "add", "ping"))
+    proxy = conn.broadcast_nowait(SHARED)
+    if method == "echo":
+        proxy.echo(bytes(rng.getrandbits(8) for _ in range(rng.randint(1, 50))))
+    elif method == "add":
+        proxy.add(rng.randint(0, 100), rng.randint(0, 100))
     else:
-        proxy.worker_ping()
+        proxy.ping()
 
 
 # ─── caller thread loops ──────────────────────────────────────────────────────
@@ -335,9 +308,9 @@ def _router_caller_loop(
     runtime: str,
     caller_id: int,
     router_port: int,
-    worker_names: list[str],
+    node_services: list[str],
 ) -> None:
-    """Fire randomised RPCs to workers via the router until _stop is set."""
+    """Fire randomised RPCs to services via the router until _stop is set."""
     from daffi import Client, TCPTransport
     from daffi.exceptions import (
         CallTimeout,
@@ -350,18 +323,11 @@ def _router_caller_loop(
     thread_name = f"RouterCaller-{caller_id}"
     rng = random.Random(caller_id)
     call_count = 0
-    attempt = 0
 
     def _connect():
-        nonlocal attempt
-        attempt += 1
-        c = Client(
-            app_name=f"chaos-rcaller-{caller_id}-r{attempt}",
-            transport=TCPTransport(HOST, router_port),
-            runtime=runtime,
-        )
-        conn = c.connect()
-        conn.wait_for_members(*worker_names, timeout=30)
+        c = Client()
+        conn = c.connect(TCPTransport(HOST, router_port), runtime=runtime)
+        conn.wait_for_services(SHARED, *node_services, timeout=30)
         return c, conn
 
     def _bug(exc: Exception, ctx: str) -> None:
@@ -399,13 +365,13 @@ def _router_caller_loop(
 
             try:
                 if mode == "rpc":
-                    _do_rpc(conn, rng, worker_names)
+                    _do_rpc(conn, rng, node_services)
                 elif mode == "rpc_nowait":
-                    _do_rpc_nowait(conn, rng, worker_names)
-                elif mode == "cast":
-                    _do_cast(conn, rng, len(worker_names))
+                    _do_rpc_nowait(conn, rng, node_services)
+                elif mode == "broadcast":
+                    _do_broadcast(conn, rng, len(node_services))
                 else:
-                    _do_cast_nowait(conn, rng)
+                    _do_broadcast_nowait(conn, rng)
 
                 with _counts_lock:
                     _counts[mode] += 1
@@ -452,18 +418,11 @@ def _service_caller_loop(
     thread_name = f"ServiceCaller-{caller_id}"
     rng = random.Random(10_000 + caller_id)
     call_count = 0
-    attempt = 0
 
     def _connect():
-        nonlocal attempt
-        attempt += 1
-        c = Client(
-            app_name=f"chaos-scaller-{caller_id}-r{attempt}",
-            transport=TCPTransport(HOST, service_port),
-            runtime=runtime,
-        )
-        conn = c.connect()
-        conn.wait_for_members(service_name, timeout=30)
+        c = Client()
+        conn = c.connect(TCPTransport(HOST, service_port), runtime=runtime)
+        conn.wait_for_services(service_name, timeout=30)
         return c, conn
 
     def _bug(exc: Exception, ctx: str) -> None:
@@ -500,7 +459,7 @@ def _service_caller_loop(
 
             try:
                 if use_nowait:
-                    proxy = conn.rpc_nowait(receiver=service_name)
+                    proxy = conn.rpc_nowait(service_name)
                     if rng.random() < 0.5:
                         proxy.svc_echo(
                             bytes(rng.getrandbits(8) for _ in range(rng.randint(1, 50)))
@@ -510,7 +469,7 @@ def _service_caller_loop(
                     with _counts_lock:
                         _counts["rpc_nowait"] += 1
                 else:
-                    proxy = conn.rpc(timeout=CALL_TIMEOUT, receiver=service_name)
+                    proxy = conn.rpc(service_name, timeout=CALL_TIMEOUT)
                     if rng.random() < 0.5:
                         payload = bytes(
                             rng.getrandbits(8) for _ in range(rng.randint(10, 200))
@@ -569,7 +528,7 @@ def _stats_loop(start: float) -> None:
             f"  [{elapsed:6.0f}s / {DURATION}s]  "
             f"calls={total:,}  {rate:.0f}/s  "
             f"rpc={c['rpc']:,}  nowait={c['rpc_nowait']:,}  "
-            f"cast={c['cast']:,}  cast_nw={c['cast_nowait']:,}  "
+            f"broadcast={c['broadcast']:,}  broadcast_nw={c['broadcast_nowait']:,}  "
             f"left={remaining:.0f}s",
             flush=True,
         )
@@ -581,13 +540,13 @@ def _stats_loop(start: float) -> None:
 def _run() -> None:
     router_port = _free_port()
     service_ports = [_free_port() for _ in range(N_SERVICES)]
-    worker_names = [f"chaos-worker-{i}" for i in range(N_WORKERS)]
+    node_services = [f"chaos-node-{i}" for i in range(N_NODES)]
     service_names = [f"chaos-service-{i}" for i in range(N_SERVICES)]
 
     print(f"\ndaffi — chaos test")
     print(f"  duration     : {DURATION}s  ({DURATION / 60:.1f} min)")
     print(f"  router port  : {router_port}")
-    print(f"  workers      : {N_WORKERS}  ({', '.join(worker_names)})")
+    print(f"  routed nodes : {N_NODES}  ({SHARED} + {', '.join(node_services)})")
     print(f"  services     : {N_SERVICES}  ({', '.join(service_names)})")
     print(
         f"  router-callers: {N_ROUTER_CALLERS}  "
@@ -618,18 +577,18 @@ def _run() -> None:
         _wait_for_port(router_port)
         print("  Router ready.")
 
-        # ── workers ───────────────────────────────────────────────────────────
-        for i in range(N_WORKERS):
+        # ── routed nodes ──────────────────────────────────────────────────────
+        for i in range(N_NODES):
             p = mp.Process(
-                target=_proc_worker,
+                target=_proc_node,
                 args=(active_runtime(), router_port, i),
                 daemon=True,
             )
             p.start()
             procs.append(p)
 
-        print(f"  Waiting for {N_WORKERS} workers…", end="", flush=True)
-        _probe_wait(router_port, set(worker_names))
+        print(f"  Waiting for {N_NODES} routed nodes…", end="", flush=True)
+        _probe_wait(router_port, [SHARED, *node_services])
         print(" done.")
 
         # ── services ──────────────────────────────────────────────────────────
@@ -648,7 +607,7 @@ def _run() -> None:
         for i in range(N_ROUTER_CALLERS):
             t = threading.Thread(
                 target=_router_caller_loop,
-                args=(active_runtime(), i, router_port, worker_names),
+                args=(active_runtime(), i, router_port, node_services),
                 name=f"RouterCaller-{i}",
                 daemon=True,
             )
@@ -721,8 +680,8 @@ def _run() -> None:
     print(f"  total calls  : {total:,}  ({total / max(elapsed, 1):.0f}/s avg)")
     print(f"  rpc          : {c['rpc']:,}")
     print(f"  rpc_nowait   : {c['rpc_nowait']:,}")
-    print(f"  cast         : {c['cast']:,}")
-    print(f"  cast_nowait  : {c['cast_nowait']:,}")
+    print(f"  broadcast    : {c['broadcast']:,}")
+    print(f"  broadcast_nw : {c['broadcast_nowait']:,}")
     print()
 
 
@@ -757,10 +716,13 @@ if __name__ == "__main__":
         help="Quick 60-second smoke test (overrides --duration)",
     )
     parser.add_argument(
-        "--workers", type=int, default=N_WORKERS, help="Worker subprocesses"
+        "--workers", type=int, default=N_NODES, help="Routed service subprocesses"
     )
     parser.add_argument(
-        "--services", type=int, default=N_SERVICES, help="Service subprocesses"
+        "--services",
+        type=int,
+        default=N_SERVICES,
+        help="Stand-alone service subprocesses",
     )
     parser.add_argument(
         "--callers", type=int, default=N_ROUTER_CALLERS, help="Router caller threads"
@@ -768,7 +730,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     DURATION = 60 if args.short else args.duration
-    N_WORKERS = args.workers
+    N_NODES = args.workers
     N_SERVICES = args.services
     N_ROUTER_CALLERS = args.callers
 

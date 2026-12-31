@@ -20,24 +20,33 @@ from daffi import Client, TCPTransport
 from daffi.exceptions import Disconnected, TransmissionFailure
 from tests.conftest import active_runtime
 
-from .conftest import HOST, quiet_kill, silence_subprocess, wait_for_members, wait_for_port
+from .conftest import (
+    HOST,
+    quiet_kill,
+    silence_subprocess,
+    wait_for_port,
+    wait_for_services,
+)
+
+DIRECT = "direct-svc"
 
 
 def _service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
-    from daffi import Service, callback
+    from daffi import Service
 
-    @callback
+    svc = Service(DIRECT)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    @callback
+    @svc.callback
     def slow(seconds):
         time.sleep(seconds)
         return seconds
 
-    svc = Service(app_name="direct-svc", workers=8, transport=TCPTransport(HOST, port), runtime=runtime)
-    svc.start()
+    svc.start(TCPTransport(HOST, port), workers=8, runtime=runtime)
     svc.join()
 
 
@@ -46,17 +55,17 @@ def service(free_port):
     proc = mp.Process(target=_service, args=(active_runtime(), free_port), daemon=True)
     proc.start()
     wait_for_port(free_port)
-    wait_for_members(free_port, {"direct-svc"})
+    wait_for_services(free_port, DIRECT)
     yield free_port, proc
     quiet_kill(proc)
 
 
 @pytest.fixture
 def conn(service):
-    client = Client(app_name="direct-cli", transport=TCPTransport(HOST, service[0]), runtime=active_runtime())
-    conn = client.connect()
+    client = Client()
+    conn = client.connect(TCPTransport(HOST, service[0]), runtime=active_runtime())
     for i in range(20):
-        assert conn.rpc(timeout=10).echo(i) == i
+        assert conn.rpc(DIRECT, timeout=10).echo(i) == i
     yield conn
     client.stop()
 
@@ -64,11 +73,13 @@ def conn(service):
 def test_quick_call_overtakes_the_caller_that_reads(conn):
     """The lone reader delivers a response meant for a later caller."""
     got = []
-    t = threading.Thread(target=lambda: got.append(conn.rpc(timeout=20).slow(2.0)))
+    t = threading.Thread(
+        target=lambda: got.append(conn.rpc(DIRECT, timeout=20).slow(2.0))
+    )
     t.start()
     time.sleep(0.3)
     started = time.monotonic()
-    assert conn.rpc(timeout=20).echo("quick") == "quick"
+    assert conn.rpc(DIRECT, timeout=20).echo("quick") == "quick"
     assert time.monotonic() - started < 1.0
     t.join(20)
     assert got == [2.0]
@@ -82,7 +93,7 @@ def test_no_call_is_stuck_while_the_number_of_callers_changes(conn):
         rnd = random.Random(seed)
         try:
             for i in range(300):
-                assert conn.rpc(timeout=10).echo([seed, i]) == [seed, i]
+                assert conn.rpc(DIRECT, timeout=10).echo([seed, i]) == [seed, i]
                 if rnd.random() < 0.1:
                     time.sleep(rnd.random() * 0.012)
             done.append(seed)
@@ -110,14 +121,14 @@ def test_signal_interrupts_a_lone_call(conn):
         timer.start()
         started = time.monotonic()
         with pytest.raises(Interrupted):
-            conn.rpc(timeout=30).slow(6.0)
+            conn.rpc(DIRECT, timeout=30).slow(6.0)
         assert time.monotonic() - started < 3.0
     finally:
         timer.cancel()
         signal.signal(signal.SIGUSR1, old)
     # The late response to the interrupted call goes to nobody.
     for i in range(50):
-        assert conn.rpc(timeout=10).echo(i) == i
+        assert conn.rpc(DIRECT, timeout=10).echo(i) == i
 
 
 def test_kill_ends_a_lone_call(service, conn):
@@ -125,5 +136,5 @@ def test_kill_ends_a_lone_call(service, conn):
     timer.start()
     started = time.monotonic()
     with pytest.raises((Disconnected, TransmissionFailure)):
-        conn.rpc(timeout=60).slow(30.0)
+        conn.rpc(DIRECT, timeout=60).slow(30.0)
     assert time.monotonic() - started < 10.0

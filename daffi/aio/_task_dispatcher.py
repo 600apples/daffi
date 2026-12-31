@@ -10,28 +10,24 @@ Execution model
 ---------------
 * The sync poller thread becomes a single ``asyncio.Task`` —
   :meth:`AsyncTaskDispatcher.handle_task_queue`.
-* Every request runs in its own ``asyncio.Task``; at most ``workers`` of
-  them run at once.  With every slot taken the poller leaves the rest in
-  the native queue (which then reports ``ServiceOverloaded`` when full) and
-  picks them up as slots free.  The poller never waits on a callback, so
-  lifecycle signals and member events are handled while callbacks run.
+* It hands every request to the workers of its service (see
+  :mod:`daffi.aio._workers`), which run it in an ``asyncio.Task`` of its own.
+  The poller never waits for one, so lifecycle signals, member events and the
+  other services are handled meanwhile.
 * Every fd has its own ``add_reader`` callback that records the fd as ready
   and wakes the poller, which then services exactly those fds.
-* Coroutine callbacks are ``await``ed directly.  Sync callbacks run on
-  daemon threads so a slow one never stalls the event loop.
+* Coroutine methods are ``await``ed directly.  Sync ones run on daemon
+  threads of their service, so a slow one never stalls the event loop.
 * ``stop`` cancels whatever is still running and does not wait for it.
 """
 
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import functools
 import inspect
 import json
 import os
-import queue
-import threading
 from typing import Any
 
 from .. import dfcore
@@ -45,84 +41,46 @@ from daffi._bindings import (
 )
 from daffi.exceptions import Evicted
 from daffi._rpc_proxy import connection_lost_error
+from daffi.aio._workers import DaemonExecutor
 from daffi._task_dispatcher import (
     _ConnEntry,
     EventType,
     _accepted,
     _exposed,
-    _lookup,
     _check_serde,
     _error_result,
+    _not_offered,
+    _refusal,
     _reply_serde,
     _send_reply,
 )
 
-
-class _DaemonExecutor(concurrent.futures.Executor):
-    """Runs sync callbacks on daemon threads.
-
-    Unlike ``ThreadPoolExecutor`` (and so the loop's default executor),
-    neither ``stop()`` nor interpreter exit waits for a callback that is
-    still running.
-    """
-
-    def __init__(self, max_workers: int) -> None:
-        self._max_workers = max_workers
-        self._tasks: queue.SimpleQueue = queue.SimpleQueue()
-        self._lock = threading.Lock()
-        self._threads = 0
-        self._idle = 0
-
-    def submit(self, fn, /, *args, **kwargs) -> concurrent.futures.Future:
-        future: concurrent.futures.Future = concurrent.futures.Future()
-        with self._lock:
-            if self._idle:
-                self._idle -= 1
-                spawn = False
-            else:
-                spawn = self._threads < self._max_workers
-                self._threads += spawn
-        self._tasks.put((future, fn, args, kwargs))
-        if spawn:
-            threading.Thread(
-                target=self._work, name="daffi-aio-callback", daemon=True
-            ).start()
-        return future
-
-    def _work(self) -> None:
-        while True:
-            future, fn, args, kwargs = self._tasks.get()
-            if future.set_running_or_notify_cancel():
-                try:
-                    future.set_result(fn(*args, **kwargs))
-                except BaseException as exc:
-                    future.set_exception(exc)
-            with self._lock:
-                self._idle += 1
+# Runs sync event handlers.
+_event_executor: DaemonExecutor
 
 
-def _new_callback_executor() -> None:
+def _new_event_executor() -> None:
     """A forked child has none of the parent's threads."""
-    global _callback_executor
-    _callback_executor = _DaemonExecutor(min(32, (os.cpu_count() or 1) + 4))
+    global _event_executor
+    _event_executor = DaemonExecutor(
+        min(32, (os.cpu_count() or 1) + 4), "daffi-aio-event"
+    )
 
 
-_new_callback_executor()
+_new_event_executor()
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_new_callback_executor)
+    os.register_at_fork(after_in_child=_new_event_executor)
 
 
 async def _invoke_callback_async(
-    func_name: str,
+    cb: Any,
     serde: SerdeFormat,
     data: bytes,
     accepted: frozenset = SerdeFormat.ALL,
-    exposed: "frozenset | None" = None,
 ) -> tuple:
     """Async counterpart of :func:`daffi._task_dispatcher._invoke_callback`."""
     try:
         _check_serde(serde, accepted)
-        cb = _lookup(func_name, exposed)
         if serde == SerdeFormat.OPAQUE:
             call = functools.partial(cb, data)
         else:
@@ -132,33 +90,88 @@ async def _invoke_callback_async(
             result = await call()
         else:
             result = await asyncio.get_running_loop().run_in_executor(
-                _callback_executor, call
+                cb.workers.threads, call
             )
         return result, MessageFlag.RESPONSE, serde
     except asyncio.CancelledError:
         raise
-    except Exception:
+    except (Exception, SystemExit):
+        # sys.exit() would end the event loop, and the caller would wait.
         return _error_result(_reply_serde(serde, accepted))
+
+
+class _Call:
+    """One incoming call, on its way from the poller to a worker."""
+
+    __slots__ = ("_dispatcher", "_entry", "_conn_num", "_task", "_cb", "size")
+
+    def __init__(self, dispatcher, entry, conn_num: int, task: tuple, cb) -> None:
+        self._dispatcher = dispatcher
+        self._entry = entry
+        self._conn_num = conn_num
+        self._task = task
+        self._cb = cb
+        self.size = len(task[1])
+
+    def live(self) -> bool:
+        """Whether the connection it came from is still served."""
+        return self._dispatcher._conns.get(self._conn_num) is self._entry
+
+    def start(self) -> asyncio.Task:
+        """Run it in a task, which is cancelled if the connection stops."""
+        running = self._dispatcher._running
+        task = asyncio.get_running_loop().create_task(self._run())
+        running[task] = self._conn_num
+        task.add_done_callback(lambda done: running.pop(done, None))
+        return task
+
+    async def _run(self) -> None:
+        conn = self._entry.conn
+        try:
+            _, data, _, serde, *_ = self._task
+            await self._reply(
+                await _invoke_callback_async(self._cb, serde, data, _accepted(conn))
+            )
+        except Exception:
+            conn.logger.exception("Task execution failed")
+
+    async def refuse(self, error: Exception) -> None:
+        await self._reply(_refusal(error, self._task[3], _accepted(self._entry.conn)))
+
+    def refuse_soon(self, error: Exception) -> None:
+        if self.live():
+            self._dispatcher._keep(asyncio.ensure_future(self.refuse(error)))
+
+    async def _reply(self, outcome: tuple) -> None:
+        uuid, _, _, _, transmitter, _, func_name, return_result = self._task
+        # A connection stopped during the call gets no reply.
+        if return_result and self.live():
+            conn = self._entry.conn
+            # The native send may block on a full socket buffer.
+            await asyncio.get_running_loop().run_in_executor(
+                conn._send_executor(),
+                _send_reply,
+                bool(conn.server_mode),
+                self._conn_num,
+                uuid,
+                transmitter,
+                func_name,
+                outcome,
+                conn.logger,
+            )
 
 
 class AsyncTaskDispatcher:
     """Async counterpart of :class:`~daffi._task_dispatcher.TaskDispatcher`.
 
-    Uses one ``asyncio.Task`` for the poller and one per request, at most
-    ``workers`` of them at a time.  Default is 1, same as the sync
-    dispatcher: callbacks run one at a time, in arrival order.  Raise
-    ``workers`` to overlap incoming callbacks (each is a Task, not a thread).
-
     The public API (``start_for_connection`` / ``stop_for_connection``) mirrors
     the sync version except that ``stop_for_connection`` is ``async def``.
     """
 
-    DEFAULT_WORKERS = 1
+    # Queued requests handed out before other tasks of the loop get a turn.
+    BATCH = 64
 
-    def __init__(self, workers: int = DEFAULT_WORKERS) -> None:
-        if workers < 1:
-            raise ValueError(f"workers must be >= 1 (got {workers!r})")
-        self.workers = workers
+    def __init__(self) -> None:
         self.connections: set = set()
         self.pollers = (
             dfcore.getMessageForClientWorker,
@@ -173,70 +186,10 @@ class AsyncTaskDispatcher:
         self._event_tails: dict[int | None, asyncio.Task] = {}
         # Request tasks still running, with the conn_num they answer.
         self._running: dict[asyncio.Task, int] = {}
-        # Connections left with queued requests because every slot was taken.
-        # The native layer will not signal them again, so a freed slot does.
-        self._starved: set[int] = set()
-
         self._conns: dict[int, _ConnEntry] = {}
         self._rfd_to_conn_num: dict[int, int] = {}
         self._ready: set[int] = set()
         self._kick: asyncio.Future | None = None
-
-    # ------------------------------------------------------------------
-    # Request tasks
-    # ------------------------------------------------------------------
-
-    def _spawn(self, conn_num: int, task_item: tuple) -> None:
-        task = asyncio.get_running_loop().create_task(self._run_task(*task_item))
-        self._running[task] = conn_num
-        task.add_done_callback(self._finished)
-
-    def _finished(self, task: asyncio.Task) -> None:
-        self._running.pop(task, None)
-        if not self._starved or len(self._running) >= self.workers:
-            return
-        for conn_num in self._starved:
-            entry = self._conns.get(conn_num)
-            if entry is not None:
-                self._ready.add(entry.wakeup.read_fd)
-        self._starved.clear()
-        self._wake_poller()
-
-    async def _run_task(
-        self,
-        uuid: int,
-        data: bytes,
-        serde: SerdeFormat,
-        transmitter: str,
-        func_name: str,
-        return_result: bool,
-        conn_num: int,
-        server_mode: bool,
-        logger,
-        accepted: frozenset,
-        exposed: "frozenset | None",
-    ) -> None:
-        try:
-            outcome = await _invoke_callback_async(
-                func_name, serde, data, accepted, exposed
-            )
-            # A connection stopped during the callback gets no reply.
-            entry = self._conns.get(conn_num)
-            if return_result and entry is not None:
-                # The native send may block on a full socket buffer.
-                await asyncio.get_running_loop().run_in_executor(
-                    entry.conn._send_executor(),
-                    _send_reply,
-                    server_mode,
-                    conn_num,
-                    uuid,
-                    transmitter,
-                    func_name,
-                    outcome,
-                    logger,
-                )
-        except Exception:
-            logger.exception("Task execution failed")
 
     # ------------------------------------------------------------------
     # Fd management
@@ -313,7 +266,6 @@ class AsyncTaskDispatcher:
         conn_num = getattr(connection, "_conn_num", None)
         self.connections.discard(connection)
         self._deregister_fds(conn_num)
-        self._starved.discard(conn_num)
         current = asyncio.current_task()
         last = not self.connections
         for task, owner in list(self._running.items()):
@@ -325,7 +277,6 @@ class AsyncTaskDispatcher:
         # A new poller may start while this one winds down; the old one exits
         # as soon as it sees it is no longer the current poller.
         poller, self._poller = self._poller, None
-        self._starved.clear()
         self._wake_poller()
         if poller is not None and poller is not current:
             poller.cancel()
@@ -368,14 +319,15 @@ class AsyncTaskDispatcher:
         """Take every queued task of *conn*.
 
         The native layer signals the fd once and not again until the queue
-        has been seen empty, so this must keep going until it is, or until
-        every slot is taken: then :meth:`_finished` brings it back here.
+        has been seen empty, so this must keep going until it is.
         """
         poller = self.pollers[bool(conn.server_mode)]
+        taken = 0
         while conn in self.connections:
-            if len(self._running) >= self.workers:
-                self._starved.add(conn_num)
-                return
+            taken += 1
+            if taken % self.BATCH == 0:
+                await asyncio.sleep(0)
+                continue
             try:
                 task = poller(conn_num)
             except Exception:
@@ -390,33 +342,20 @@ class AsyncTaskDispatcher:
                 conn.logger.exception("Task dispatch failed")
 
     async def _dispatch_task(self, conn: Any, conn_num: int, task: tuple) -> None:
-        (
-            uuid,
-            data,
-            flag,
-            serde,
-            transmitter,
-            _receiver,
-            func_name,
-            return_result,
-        ) = task
+        _, data, flag, *_, func_name, _ = task
         if flag == MessageFlag.EVENTS:
             await self._dispatch_event(conn, json.loads(data))
             return
-        task_item = (
-            uuid,
-            data,
-            serde,
-            transmitter,
-            func_name,
-            return_result,
-            conn_num,
-            bool(conn.server_mode),
-            conn.logger,
-            _accepted(conn),
-            _exposed(conn),
-        )
-        self._spawn(conn_num, task_item)
+        entry = self._conns.get(conn_num)
+        if entry is None:
+            return
+        exposed = _exposed(conn)
+        cb = exposed.get(func_name) if exposed is not None else None
+        call = _Call(self, entry, conn_num, task, cb)
+        error = _not_offered(func_name) if cb is None else cb.workers.submit(call)
+        if error is not None:
+            # Awaited: refusals must not pile up faster than they are sent.
+            await call.refuse(error)
 
     async def _handle_lifecycle_signal(
         self, conn: Any, conn_num: int, reason: bytes
@@ -439,7 +378,7 @@ class AsyncTaskDispatcher:
         if not evicted and isinstance(conn._connection_error, Evicted):
             # The server closes an evicted connection; that close is not news.
             return
-        err = connection_lost_error(evicted, conn.app_name)
+        err = connection_lost_error(evicted, conn.name)
         AsyncResponseNotifier.signal_lifecycle_error(conn_num, err)
         conn._connection_error = err
         conn._disconnected = True
@@ -462,7 +401,6 @@ class AsyncTaskDispatcher:
                 conn_num,
                 conn._exposed_names(),
             )
-            conn._register_executors()
         except Exception:
             conn.logger.exception("INIT handshake failed")
 
@@ -505,11 +443,11 @@ class AsyncTaskDispatcher:
                         await handler(member)
                         continue
                     result = await loop.run_in_executor(
-                        _callback_executor, handler, member
+                        _event_executor, handler, member
                     )
                     if asyncio.iscoroutine(result):
                         await result
-                except Exception:
+                except (Exception, SystemExit):
                     conn.logger.exception(f"Event handler {handler!r} failed")
 
         task = asyncio.ensure_future(_run())

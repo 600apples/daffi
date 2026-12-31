@@ -74,10 +74,10 @@
     log(`Connecting to ${url} …`, 'inf');
     try {
       const client = new DaffiClient('browser-json-client', {
-        wsUrl: url,
+        serde: 'json',  // for every call that does not name its own
       });
       client.addEventHandler(e => log(`event: ${e.member} → ${e.type}`, 'inf'));
-      conn = await client.connect();
+      conn = await client.connect(url);
       log('Connected!', 'ok');
       ['btnAdd','btnGreet','btnDisconnect'].forEach(id => document.getElementById(id).disabled = false);
       document.getElementById('btnConnect').disabled = true;
@@ -98,7 +98,7 @@
     const b = parseFloat(document.getElementById('numB').value);
     log(`→ add(${a}, ${b}) …`);
     try {
-      const result = await conn.rpc({ serde: 'json', timeout: 5000 }).add(a, b);
+      const result = await conn.rpc('demo', { timeout: 5000 }).add(a, b);
       log(`← add = ${result}`, 'ok');
     } catch (err) { log(`Error: ${err}`, 'err'); }
   };
@@ -107,7 +107,7 @@
     const name = document.getElementById('greetName').value;
     log(`→ greet(${JSON.stringify(name)}) …`);
     try {
-      const result = await conn.rpc({ serde: 'json', timeout: 5000 }).greet(name);
+      const result = await conn.rpc('demo', { timeout: 5000 }).greet(name);
       log(`← greet = ${JSON.stringify(result)}`, 'ok');
     } catch (err) { log(`Error: ${err}`, 'err'); }
   };

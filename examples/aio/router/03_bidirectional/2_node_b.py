@@ -1,19 +1,23 @@
 """
 aio/router/03_bidirectional — Node B (async).
 
-Uses AsyncClient as both a worker (registers 'greet') and a caller
-(calls 'status' on node-a).  Both nodes are peers — neither is a
-dedicated server.
+Runs the 'greeter' service, and a client that calls the 'monitor' service of
+node-a.  A service only answers calls; making them takes a client.
 
 Start 1_router.py first, then this, then 3_node_a.py.
 """
 
 import asyncio
-from daffi import callback, TCPTransport
-from daffi.aio import AsyncClient
+
+from daffi import TCPTransport
+from daffi.aio import AsyncClient, AsyncService
+
+ROUTER = TCPTransport("127.0.0.1", 6003)
+
+service = AsyncService("greeter")
 
 
-@callback
+@service.callback
 async def greet(name: str) -> str:
     print(f"[node-b] greet({name!r}) called")
     await asyncio.sleep(0)
@@ -21,18 +25,22 @@ async def greet(name: str) -> str:
 
 
 async def main():
-    node = AsyncClient(app_name="node-b", transport=TCPTransport("0.0.0.0", 6003))
-    conn = await node.connect()
-    print("node-b connected — waiting for node-a…")
+    await service.connect_to_router(ROUTER)
 
-    await conn.wait_for_members("node-a", timeout=30)
-    print("node-a is online — calling status()")
+    client = AsyncClient(client_name="node-b")
+    conn = await client.connect(ROUTER)
+    print("node-b connected — waiting for 'monitor'…")
 
-    result = await conn.rpc(timeout=5, receiver="node-a").status()
+    await conn.wait_for_services("monitor", timeout=30)
+    print("'monitor' is online — calling status()")
+
+    result = await conn.rpc("monitor", timeout=5).status()
     print(f"[node-b] node-a replied: {result!r}")
 
+    # Give node-a time to make its call too.
     await asyncio.sleep(3)
-    await node.stop()
+    await client.stop()
+    await service.stop()
 
 
 if __name__ == "__main__":

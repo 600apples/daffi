@@ -14,7 +14,7 @@ This is an optional companion to the Python library. Python docs do not cover it
 
 1. The browser loads `daffi.js` and fetches `app.wasm`.
 2. `DaffiClient.connect()` opens a WebSocket to the Python backend (Service or Router) and performs the daffi handshake through the WASM core.
-3. Every `rpc()` / `cast()` call goes through the WASM message builder, is sent over the WebSocket, and the response is decoded back through WASM.
+3. Every call goes through the WASM message builder, is sent over the WebSocket, and the response is decoded back through WASM.
 
 The Python side sees the browser as a regular daffi Client — no special configuration needed.
 
@@ -26,8 +26,8 @@ The Python side sees the browser as a regular daffi Client — no special config
 `app.wasm` is fetched automatically from the same CDN release — **you do not need to host or specify it yourself.**
 
 ```html
-<!-- daffi.js client library (pinned to release 4.0.2). MessagePack is built in. -->
-<script src="https://cdn.jsdelivr.net/gh/600apples/daffi@4.0.2/js-client/daffi.js"></script>
+<!-- daffi.js client library (pinned to release 5.0.0). MessagePack is built in. -->
+<script src="https://cdn.jsdelivr.net/gh/600apples/daffi@5.0.0/js-client/daffi.js"></script>
 ```
 
 ---
@@ -38,7 +38,7 @@ The Python side sees the browser as a regular daffi Client — no special config
 
 ```javascript
 // Explicit name:
-const client = new DaffiClient(name, options);
+const client = new DaffiClient("my-app", options);
 
 // Auto-generated name (e.g. "localhost-0x3f9a12bc"):
 const client = new DaffiClient(options);
@@ -46,21 +46,25 @@ const client = new DaffiClient(options);
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `name` | `string` | `"hostname-0x<random>"` | Unique name for this browser client. When omitted, a name is generated automatically from `location.hostname` + a random 32-bit hex suffix. |
-| `options.wsUrl` | `string` | **required** | WebSocket URL of the Python backend. No default — must always be provided explicitly (e.g. `"ws://127.0.0.1:5000"`). |
+| `clientName` | `string` | `"hostname-0x<random>"` | Unique name for this browser client. When omitted, a name is generated from `location.hostname` and a random suffix. |
+| `options.serde` | `string` | — | Format of every call that does not name its own. By default calls use `"msgpack"` and streams `"raw"`. |
 | `options.autoreconnect` | `boolean` | `false` | Reconnect automatically when the server drops the link. |
 | `options.reconnectDelay` | `number` (ms) | `2000` | Base delay before the first retry. Doubles after each failure, capped at 60 s. |
-| `options.authToken` | `string` | `""` | Token of a server started with `auth_token=`. Requires an explicit `name`. Anyone who can read the page can read it. |
 
 > **Note:** `app.wasm` is loaded automatically from the CDN release that matches the `daffi.js` version — there is no `wasmPath` option.
 
-### `client.connect()` → `Promise<Connection>`
+### `client.connect(wsUrl, options)` → `Promise<Connection>`
 
-Performs the daffi handshake and returns a `Connection` object.
+Connects to a Service or Router, performs the daffi handshake and returns a `Connection` object.
 
 ```javascript
-const conn = await client.connect();
+const conn = await client.connect("ws://127.0.0.1:5000");
 ```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `wsUrl` | `string` | **required** | WebSocket URL of the Python backend. Use `wss://` with a server that has `tls=True`. |
+| `options.authToken` | `string` | `""` | Token of a server started with `auth_token=`. Requires an explicit `clientName`. Anyone who can read the page can read it. |
 
 ### `client.stop()`
 
@@ -82,16 +86,16 @@ handlers still run.
 ```javascript
 client.addEventHandler(event => {
     console.log(event.type, event.member);
-    // "connected"    "worker-A"
-    // "disconnected" "worker-A"
+    // "connected"    "myhost-0x3f9a01c2"
+    // "disconnected" "myhost-0x3f9a01c2"
 });
 ```
 
 ### While disconnected
 
 Calls made while the connection is down fail at once with
-`Error("Connection is closed")`: the promise of `rpc()`, `cast()` and
-`stream()` rejects, while `stream_nowait()` and `cast_nowait()` throw.
+`Error("Connection is closed")`: the promise of `rpc()`, `broadcast()` and
+`stream()` rejects, while `stream_nowait()` and `broadcast_nowait()` throw.
 Calls already waiting when the connection drops are rejected with
 `"Connection closed unexpectedly"`.
 
@@ -101,103 +105,78 @@ A reply that arrives after its call timed out is dropped.
 
 ## Connection methods
 
-All four call styles mirror the Python API exactly.
+The calls mirror the Python API. Each names the service first; the method is then called on what that returns.
 
-### `conn.rpc(options)` — one target, blocking
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `timeout` | `number` (ms) | `null` | Reject if there is no reply within this time. Ignored by the `*_nowait` calls. |
+| `serde` | `"json"` \| `"msgpack"` \| `"raw"` | `"msgpack"`, streams `"raw"` | Serialisation format. |
+
+### `conn.rpc(serviceName, options)` — call and wait
+
+Calls one running copy of the service. If several copies run, they take turns.
 
 ```javascript
-const result = await conn.rpc({ timeout: 5000 }).add(3, 4);
+const result = await conn.rpc("calc", { timeout: 5000 }).add(3, 4);
 // → 7
 ```
 
-| Option | Type | Default | Description                          |
-|---|---|---|--------------------------------------|
-| `receiver` | `string` | `""` | Pin to a specific worker name.       |
-| `timeout` | `number` (ms) | `null` | Reject if no reply within this time. |
-| `serde` | `"json"` \| `"msgpack"` \| `"raw"` | `"msgpack"` | Serialisation format.                |
-
-### `conn.rpc_nowait(options)` — one target, fire-and-forget
+### `conn.rpc_nowait(serviceName, options)` — call without waiting
 
 ```javascript
-conn.rpc_nowait({ serde: "json" }).log_event({ page: "/home" });
+conn.rpc_nowait("audit").log_event({ page: "/home" });
 ```
 
-Same options as `rpc()` — `timeout` is ignored.
+### `conn.broadcast(serviceName, options)` — call every copy
 
-### `conn.cast(options)` — all workers, collect results
-
-Broadcasts to every connected worker that exposes the function.
-Returns a `Promise<{ workerName: result, … }>` dict — exactly like the Python `cast()`.
+Calls every running copy of the service, and no other service. Resolves to one result per copy; the keys are generated ids.
 
 ```javascript
-const results = await conn.cast({ timeout: 5000 }).ping();
-// → { "worker-A": "pong from worker-A", "worker-B": "pong from worker-B" }
+const results = await conn.broadcast("math", { timeout: 5000 }).ping();
+// → { "myhost-0x3f9a01c2": "pong", "myhost-0x81c2d4e7": "pong" }
 ```
 
-| Option | Type | Default | Description                                   |
-|---|---|---|-----------------------------------------------|
-| `receiver` | `string \| string[]` | `null` | Restrict to these worker names (exact match). `null` = all. |
-| `timeout` | `number` (ms) | `null` | Per-peer timeout.                             |
-| `serde` | `string` | `"msgpack"` | Serialisation format.                         |
-
-### `conn.cast_nowait(options)` — all workers, fire-and-forget
+### `conn.broadcast_nowait(serviceName, options)` — call every copy without waiting
 
 ```javascript
-conn.cast_nowait({ serde: "json" }).notify("shutdown");
-
-// Partial broadcast
-conn.cast_nowait({ serde: "json", receiver: ["worker-B"] }).notify("targeted");
+conn.broadcast_nowait("math").notify("shutdown");
 ```
 
-### `conn.stream(options)`
+### `conn.stream(serviceName, options)` — send chunk by chunk
 
-Alias for `rpc_nowait()`. Accepts generator functions for OPAQUE streaming:
+Sends an iterable and waits until each chunk is handled. All chunks go to the same copy of the service.
 
 ```javascript
-conn.stream({ serde: "raw" }).pipe(function* () {
-    yield new Uint8Array([0x01, 0x02]);
-    yield new Uint8Array([0x03, 0x04]);
-});
+await conn.stream("files").receive_chunk([
+    new Uint8Array([0x01, 0x02]),
+    new Uint8Array([0x03, 0x04]),
+]);
 ```
 
-### `conn.waitForMembers(members, options?)` — synchronise on worker availability
+`conn.stream_nowait(serviceName, options)` does the same without waiting, so chunks can pile up.
 
-In a multi-worker environment the browser often connects before all Python workers
-are online.  `waitForMembers()` **blocks (async) until every listed worker name
-appears** in the Router's member registry, then resolves.  This lets you open
-the page and start the workers in any order without adding manual delays or
-error-retry loops.
+### `conn.bind(serviceName)` — without repeating the name
 
 ```javascript
-const conn = await client.connect();
-
-// Wait until 'py-worker' is registered — resolves as soon as it connects.
-await conn.waitForMembers('py-worker');
-
-// The worker is guaranteed to be online now.
-const result = await conn.rpc({ receiver: 'py-worker', timeout: 5000 }).process(7);
+const users = conn.bind("users");
+await users.rpc({ timeout: 5000 }).get_user(1);
 ```
 
-Multiple workers:
+### `conn.waitForServices(services, options)` — wait until services are online
+
+The browser often connects before all Python services are online. `waitForServices()`
+resolves once every named service can be called, so the start order does not matter.
 
 ```javascript
-// All three must be online before proceeding.
-await conn.waitForMembers(['worker-A', 'worker-B', 'worker-C']);
-const results = await conn.cast({ timeout: 5000 }).ping();
+await conn.waitForServices("calc");
+await conn.waitForServices(["users", "orders"], { timeout: 30000 });
 ```
 
-With a deadline:
-
-```javascript
-// Raises an Error after 30 s if not all workers appeared.
-await conn.waitForMembers(['worker-A', 'worker-B'], { timeout: 30000 });
-```
-
-| Option | Type | Default | Description                            |
-|---|---|---|----------------------------------------|
-| `members` | `string \| string[]` | — | Worker name(s) to wait for.            |
-| `options.timeout` | `number` (ms) \| `null` | `null` | Max wait in ms. `null` = wait forever. |
-| `options.interval` | `number` (ms) | `1000` | Poll interval in ms.                   |
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `services` | `string \| string[]` | — | Service name(s) to wait for. |
+| `options.timeout` | `number` (ms) \| `null` | `null` | Longest wait; then the promise rejects. `null` waits forever. |
+| `options.interval` | `number` (ms) | `200` | Poll interval. |
 
 ---
 
@@ -221,16 +200,15 @@ compiled once and reused — only the WebSocket is replaced on each attempt.
 
 ```javascript
 const client = new DaffiClient("browser-caller", {
-    wsUrl:          "ws://127.0.0.1:6001",
     autoreconnect:  true,   // reconnect automatically after disconnect
     reconnectDelay: 2000,   // first retry after 2 s; then 4 s, 8 s … (max 60 s)
 });
 
-const conn = await client.connect();
+const conn = await client.connect("ws://127.0.0.1:6001");
 
 // conn reads the current connNum at call time — after a transparent reconnect
 // the same conn object routes through the new connection automatically.
-const result = await conn.rpc({ timeout: 5000 }).multiply(6, 7);
+const result = await conn.rpc("calc", { timeout: 5000 }).multiply(6, 7);
 ```
 
 When a disconnect is detected, `socket.onclose` fires and the scheduler
@@ -250,8 +228,8 @@ Confidentiality is delegated to TLS. Run the Python backend with a TLS
 browser using a `wss://` URL:
 
 ```javascript
-const client = new DaffiClient("my-app", { wsUrl: "wss://example.com:5000" });
-const conn   = await client.connect();
+const client = new DaffiClient("my-app");
+const conn   = await client.connect("wss://example.com:5000");
 ```
 
 The browser will refuse the upgrade unless the server presents a
@@ -269,7 +247,7 @@ transport.websocket_allowed_origins = ["https://app.example.com"]
 ```
 
 A server started with `auth_token=` also needs the token from the page
-(`authToken` option). It only keeps out clients that don't have it: anyone
+(the `authToken` option of `connect()`). It only keeps out clients that don't have it: anyone
 who can load the page can read it.
 
 ---
@@ -280,11 +258,11 @@ who can load the page can read it.
 |---|---|---|
 | Service — JSON | `examples/01_service_json/` | Browser calls a Python Service with JSON. |
 | Service — MSGPACK | `examples/02_service_msgpack/` | Same, using binary MSGPACK. |
-| Router — JSON | `examples/03_router_json/` | Browser → Router → Python worker (JSON). |
+| Router — JSON | `examples/03_router_json/` | Browser → Router → Python service (JSON). |
 | Router — MSGPACK | `examples/04_router_msgpack/` | Same, using binary MSGPACK. |
-| cast() | `examples/05_cast/` | Broadcast to 3 workers, display result dict. |
-| cast_nowait() | `examples/06_cast_nowait/` | Fire-and-forget broadcast to 3 workers. |
-| waitForMembers() | `examples/07_wait_for_members/` | Block until a Python worker is online before calling it. |
+| broadcast() | `examples/05_broadcast/` | Call 3 copies of a service, show all results. |
+| broadcast_nowait() | `examples/06_broadcast_nowait/` | The same without waiting for results. |
+| waitForServices() | `examples/07_wait_for_services/` | Block until a Python service is online before calling it. |
 
 ### Running an example
 
@@ -305,19 +283,15 @@ who can load the page can read it.
   <meta charset="UTF-8">
   <title>daffi demo</title>
   <!-- app.wasm is fetched automatically from the same CDN release -->
-  <script src="https://cdn.jsdelivr.net/gh/600apples/daffi@4.0.2/js-client/daffi.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/600apples/daffi@5.0.0/js-client/daffi.js"></script>
 </head>
 <body>
 <script>
 (async () => {
-  // wsUrl is required — there is no default
-  const client = new DaffiClient("browser-client", {
-    wsUrl: "ws://127.0.0.1:5000",
-  });
+  const client = new DaffiClient("browser-client");
+  const conn = await client.connect("ws://127.0.0.1:5000");
 
-  const conn = await client.connect();
-
-  const result = await conn.rpc({ timeout: 5000 }).add(3, 4);
+  const result = await conn.rpc("calc", { timeout: 5000 }).add(3, 4);
   console.log("add(3, 4) =", result);   // 7
 })();
 </script>

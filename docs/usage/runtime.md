@@ -1,6 +1,6 @@
 # Native runtime
 
-Daffi's compiled core supports two connection-handling models, configurable through the `runtime` argument.
+Daffi's compiled core supports two connection-handling models, selected with the `runtime` option of `start()`, `connect_to_router()` and `connect()`.
 
 The model only changes how the native core waits for network data. Callbacks, call styles, serialization formats, and the Python API are the same in both models.
 
@@ -20,15 +20,13 @@ The model only changes how the native core waits for network data. Callbacks, ca
 
 ## Selecting a runtime
 
-The runtime is selected once per process by the `runtime` argument of any `Router`, `Service`, or `Client`. Omitting `runtime` selects `threads`. A process cannot mix the two models; conflicting initialization raises `InitializationError`.
+The first `Router`, `Service` or `Client` that starts selects the runtime of its process. Omitting `runtime` selects `threads`. A process cannot mix the two models; conflicting initialization raises `InitializationError`.
 
 ```python
 from daffi import Runtime, Router, TCPTransport
 
-router = Router(
-    transport=TCPTransport("127.0.0.1", 6000),
-    runtime=Runtime.EVENTED,
-)
+router = Router()
+router.start(TCPTransport("127.0.0.1", 6000), runtime=Runtime.EVENTED)
 ```
 
 `"threads"` / `"evented"` are also accepted in place of the enum. Check which runtime is active:
@@ -39,7 +37,7 @@ from daffi import dfcore
 print(dfcore.getRuntime())  # "evented" or "threads"
 ```
 
-| Argument | Values | Default |
+| Option | Values | Default |
 |---|---|---|
 | `runtime` | `Runtime.THREADS`, `Runtime.EVENTED` (or `"threads"`, `"evented"`) | `threads` |
 
@@ -71,18 +69,5 @@ Use `evented` when:
 
 - A Router or Service needs to maintain many simultaneous connections.
 - Native thread count is a limiting resource (containers with a low `pids` limit, small memory requests).
-- Most connections are idle, such as workers waiting for tasks.
+- Most connections are idle, such as services waiting for calls.
 - One process opens many `Client` connections.
-
-If you are unsure, keep the default. Switch a Router or Service to `evented` when thread count grows with the number of connections and that becomes a problem. Nothing else in your code needs to change.
-
----
-
-## How it works
-
-- **Event loops.** A small fixed set of loop threads waits for socket readiness with kqueue (macOS/BSD) or epoll (Linux). Each new connection is assigned to a loop round-robin.
-- **Incremental decoding.** When a socket becomes readable, the loop reads available data and feeds it to a frame decoder. Complete messages are dispatched the same way as in the threaded model.
-- **Blocking pool.** Work that can block for a long time (TLS handshake, protocol probe, WebSocket sessions) never runs on a loop thread. It runs on an elastic pool so a silent peer cannot delay other connections.
-- **Shutdown.** `stop()` behaves the same in both models. It returns once every connection is closed and native resources are released.
-
-The evented model is available on macOS and Linux.

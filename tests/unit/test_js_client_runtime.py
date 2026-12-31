@@ -12,7 +12,8 @@ Each test fails on the behaviour that used to happen:
 * a throwing event handler (or a reply that could not be decoded) threw
   through the wasm frame, skipping its cleanup and the other handlers;
 * after ``stop()`` autoreconnect stayed off for good;
-* the cast receiver filter matched by prefix (``w1`` matched ``w10``).
+* names were matched by prefix (``w1`` matched ``w10``), so a call could reach
+  a service whose name only begins the same.
 """
 
 from __future__ import annotations
@@ -143,7 +144,7 @@ const mockExports = {
     sendMessage(dp, dl, rp, rl, fp, fl, serde, rr) {
         const receiver = readStr(rp, rl), func = readStr(fp, fl);
         if (mock.failSend) { setError(mock.failSend); return 0; }
-        const actual = receiver || 'svc';
+        const actual = receiver || 'node';
         const uuid = mock.nextUuid();
         const frame = enc(func);
         mock.imports.window._sendToSocket(writeBytes(frame), frame.length);
@@ -187,7 +188,7 @@ var WebAssembly = {
 const flush = () => sleep(0);
 const reply = (uuid, value) => ({ uuid, decoder: 1, data: JSON.stringify({ args: [value], kwargs: {} }) });
 async function connect(client) {
-    const p = client.connect();
+    const p = client.connect('ws://x');
     await flush();
     const ws = sockets[sockets.length - 1];
     ws._open();
@@ -225,9 +226,9 @@ def _run(body: str) -> None:
 
 def test_late_reply_is_dropped_and_cannot_resolve_a_later_call():
     _run("""
-        const client = new DaffiClient('js', { wsUrl: 'ws://x' });
+        const client = new DaffiClient('js');
         const [conn, ws] = await connect(client);
-        const timedOut = settle(conn.rpc({ serde: 'json', timeout: 100 }).f());
+        const timedOut = settle(conn.rpc('svc', { serde: 'json', timeout: 100 }).f());
         const oldUuid = mock.sent[mock.sent.length - 1].uuid;
         await sleep(150);
         check((await timedOut)[1] === 'Operation timed out', 'timeout');
@@ -235,7 +236,7 @@ def test_late_reply_is_dropped_and_cannot_resolve_a_later_call():
         check(Object.keys(client.pendingMessages).length === 0, 'late reply kept');
 
         mock.uuid = oldUuid;  // the u16 counter came round
-        const next = conn.rpc({ serde: 'json' }).f();
+        const next = conn.rpc('svc', { serde: 'json' }).f();
         check(mock.sent[mock.sent.length - 1].uuid === oldUuid, 'uuid reused');
         ws._deliver(reply(oldUuid, 'new'));
         check((await next) === 'new', 'later call got its own reply');
@@ -244,10 +245,10 @@ def test_late_reply_is_dropped_and_cannot_resolve_a_later_call():
 
 def test_calls_while_disconnected_reject_at_once():
     _run("""
-        const client = new DaffiClient('js', { wsUrl: 'ws://x' });
+        const client = new DaffiClient('js');
         const [conn, ws] = await connect(client);
-        const rpc = conn.rpc({ serde: 'json' });
-        const nowait = conn.stream_nowait();
+        const rpc = conn.rpc('svc', { serde: 'json' });
+        const nowait = conn.stream_nowait('svc');
         const waiting = settle(rpc.f());
         ws._serverClose();
         check((await waiting)[1] === 'Connection closed unexpectedly', 'pending rejected');
@@ -256,32 +257,32 @@ def test_calls_while_disconnected_reject_at_once():
         try { nowait.f([enc('x')]); } catch (e) { threw = e.message; }
         check(threw === 'Connection is closed', 'stream_nowait threw');
         threw = null;
-        try { conn.rpc(); } catch (e) { threw = e.message; }
+        try { conn.rpc('svc'); } catch (e) { threw = e.message; }
         check(threw === 'Connection is closed', 'proxy creation');
     """)
 
 
 def test_send_failure_is_reported_by_the_wasm_error():
     _run("""
-        const client = new DaffiClient('js', { wsUrl: 'ws://x' });
+        const client = new DaffiClient('js');
         const [conn] = await connect(client);
         mock.failSend = 'failed to create message: error.ReceiverNotFound';
-        const out = await settle(conn.rpc({ serde: 'json', receiver: 'nobody' }).f());
+        const out = await settle(conn.rpc('svc', { serde: 'json' }).f());
         check(out[0] === 'err' && out[1].includes('ReceiverNotFound'), out[1]);
     """)
 
 
 def test_failed_open_and_handshake_discard_the_socket():
     _run("""
-        const client = new DaffiClient('js', { wsUrl: 'ws://x', autoreconnect: true });
-        const first = settle(client.connect());
+        const client = new DaffiClient('js', { autoreconnect: true });
+        const first = settle(client.connect('ws://x'));
         await flush();
         const ws1 = sockets[0];
         await sleep(8001);
         check((await first)[1].includes('open timeout'), 'open timeout');
         check(ws1.closeCalls === 1 && ws1.onmessage === null && ws1.onclose === null, 'ws1 discarded');
 
-        const second = settle(client.connect());
+        const second = settle(client.connect('ws://x'));
         await flush();
         const ws2 = sockets[1];
         ws2._open();
@@ -291,7 +292,7 @@ def test_failed_open_and_handshake_discard_the_socket():
 
         const staleMessage = ws2.onmessage;
         const [conn, ws3] = await connect(client);
-        const waiting = settle(conn.rpc({ serde: 'json' }).f());
+        const waiting = settle(conn.rpc('svc', { serde: 'json' }).f());
         const uuid = mock.sent[mock.sent.length - 1].uuid;
         // Frames or a close from an older socket do not touch this connection.
         if (staleMessage) staleMessage({ data: enc(JSON.stringify(reply(uuid, 'stale'))).buffer });
@@ -304,7 +305,7 @@ def test_failed_open_and_handshake_discard_the_socket():
 
 def test_throwing_handlers_and_bad_replies_do_not_escape_into_wasm():
     _run("""
-        const client = new DaffiClient('js', { wsUrl: 'ws://x' });
+        const client = new DaffiClient('js');
         const [conn, ws] = await connect(client);
         const seen = [];
         client.addEventHandler(() => { throw new Error('boom'); });
@@ -315,7 +316,7 @@ def test_throwing_handlers_and_bad_replies_do_not_escape_into_wasm():
         check(seen.length === 1 && seen[0] === 'w1', 'second handler ran');
         check(console.errors.some(e => e.includes('boom')), 'reported');
 
-        const bad = settle(conn.rpc().f());
+        const bad = settle(conn.rpc('svc').f());
         const uuid = mock.sent[mock.sent.length - 1].uuid;
         ws._deliver({ uuid, decoder: 3, raw: [0xc1] });
         check(mock.completed === before + 2, 'returned after a bad reply');
@@ -325,7 +326,7 @@ def test_throwing_handlers_and_bad_replies_do_not_escape_into_wasm():
 
 def test_connect_after_stop_turns_autoreconnect_back_on():
     _run("""
-        const client = new DaffiClient('js', { wsUrl: 'ws://x', autoreconnect: true, reconnectDelay: 10 });
+        const client = new DaffiClient('js', { autoreconnect: true, reconnectDelay: 10 });
         await connect(client);
         client.stop();
         const [, ws] = await connect(client);
@@ -336,20 +337,99 @@ def test_connect_after_stop_turns_autoreconnect_back_on():
     """)
 
 
-def test_cast_filter_matches_names_exactly_and_members_are_cached():
+def test_broadcast_matches_names_exactly_and_members_are_cached():
     _run("""
-        const client = new DaffiClient('js', { wsUrl: 'ws://x' });
+        const client = new DaffiClient('js');
         const [conn, ws] = await connect(client);
-        mock.members = [{ name: 'w1', methods: ['f'] }, { name: 'w10', methods: ['f'] }];
+        mock.members = [
+            { name: 'n1', methods: ['w1.f'] }, { name: 'n2', methods: ['w1.f', 'w1.g'] },
+            { name: 'n3', methods: ['w10.f'] }, { name: 'n4', methods: ['w1.ff'] },
+            { name: 'browser', methods: null },
+        ];
         mock.version++;
         const calls = mock.memberCalls;
-        conn.cast_nowait({ receiver: 'w1' }).f(1);
-        conn.cast_nowait({ receiver: ['w1'] }).f(2);
-        check(mock.sent.slice(-2).every(s => s.receiver === 'w1'), 'exact match');
+        conn.broadcast_nowait('w1').f(1);
+        conn.bind('w1').broadcast_nowait().f(2);
+        check(mock.sent.map(s => s.receiver).join() === 'n1,n2,n1,n2', 'every copy, no other');
+        check(mock.sent.every(s => s.func === 'w1.f'), 'full method name');
         check(mock.memberCalls === calls + 1, 'member list read once');
-        ws._deliver({ event: { type: 'disconnected', member: 'w10' } });
-        conn.cast_nowait().f(3);
+        ws._deliver({ event: { type: 'disconnected', member: 'n3' } });
+        conn.broadcast_nowait('w1').f(3);
         check(mock.memberCalls === calls + 2, 're-read after an event');
+    """)
+
+
+def test_broadcast_collects_the_results_by_node():
+    _run("""
+        const client = new DaffiClient('js');
+        const [conn, ws] = await connect(client);
+        mock.members = [{ name: 'n1', methods: ['svc.f'] }, { name: 'n2', methods: ['svc.f'] }];
+        mock.version++;
+        const all = conn.broadcast('svc', { serde: 'json' }).f();
+        for (const { uuid, receiver } of mock.sent.slice()) ws._deliver(reply(uuid, 'from ' + receiver));
+        check(JSON.stringify(await all) === '{"n1":"from n1","n2":"from n2"}', 'results');
+        const none = await settle(conn.broadcast('nobody').f());
+        check(none[1] === 'No connected node offers "nobody.f"', none[1]);
+    """)
+
+
+def test_copies_of_a_service_take_turns_per_method():
+    _run("""
+        const client = new DaffiClient('js');
+        const [conn] = await connect(client);
+        mock.members = [
+            { name: 'n1', methods: ['a.f', 'b.f'] }, { name: 'n2', methods: ['a.f', 'b.f'] },
+        ];
+        mock.version++;
+        for (let i = 0; i < 3; i++) {
+            conn.rpc_nowait('a').f();
+            conn.rpc_nowait('b').f();  // must not take a turn of the other
+        }
+        for (const service of ['a', 'b']) {
+            const nodes = mock.sent.filter(s => s.func === `${service}.f`).map(s => s.receiver);
+            check(nodes.join() === 'n1,n2,n1', service + ': ' + nodes);
+        }
+        mock.sent.length = 0;
+        conn.stream_nowait('a').f([enc('x'), enc('y'), enc('z')]);
+        check(mock.sent.every(s => s.receiver === 'n2') && mock.sent.length === 3, 'one stream, one copy');
+    """)
+
+
+def test_wait_for_services():
+    _run("""
+        const client = new DaffiClient('js');
+        const [conn] = await connect(client);
+        mock.members = [{ name: 'n1', methods: ['users2.f'] }];
+        mock.version++;
+        let ready = false;
+        const waiting = conn.waitForServices(['users', 'users2']).then(() => { ready = true; });
+        await sleep(500);
+        check(!ready, 'users2 is not users');
+        mock.members = [{ name: 'n1', methods: ['users2.f', 'users.f'] }];
+        mock.version++;
+        await waiting;
+        const late = await settle(conn.waitForServices('gone', { timeout: 0 }));
+        check(late[1] === 'Timed out waiting for services: gone', late[1]);
+    """)
+
+
+def test_names_and_the_url_are_checked():
+    _run("""
+        const client = new DaffiClient('js');
+        check((await settle(client.connect()))[1].includes('needs the WebSocket URL'), 'url');
+        const unnamed = new DaffiClient({ autoreconnect: false });
+        const refused = await settle(unnamed.connect('ws://x', { authToken: 's3cret' }));
+        check(refused[1].includes('requires an explicit client name'), refused[1]);
+        check(sockets.length === 0, 'no socket opened');
+
+        const [conn] = await connect(client);
+        for (const bad of [undefined, '', { timeout: 5 }]) {
+            for (const make of [() => conn.rpc(bad), () => conn.broadcast(bad), () => conn.bind(bad)]) {
+                let threw = null;
+                try { make(); } catch (e) { threw = e.message; }
+                check(threw === 'serviceName must be a non-empty string', String(threw));
+            }
+        }
     """)
 
 
@@ -391,36 +471,46 @@ def test_msgpack_round_trip_matches_python():
 
 def test_replies_are_decoded_per_format_and_stream_waits_per_chunk():
     _run("""
-        const client = new DaffiClient('js', { wsUrl: 'ws://x' });
+        const client = new DaffiClient('js');
         const [conn, ws] = await connect(client);
         const last = () => mock.sent[mock.sent.length - 1].uuid;
 
-        const bin = conn.rpc({ serde: 'raw' }).f(new Uint8Array([0, 0xff, 7]));
+        const bin = conn.rpc('svc', { serde: 'raw' }).f(new Uint8Array([0, 0xff, 7]));
         ws._deliver({ uuid: last(), decoder: 0, raw: [0, 0xff, 7] });
         const b = await bin;
         check(b instanceof Uint8Array && b.length === 3 && b[1] === 0xff, 'binary reply');
         check(b.buffer !== mock.heap, 'binary reply is a copy');
 
-        const text = conn.rpc({ serde: 'raw' }).f('q');
+        const text = conn.rpc('svc', { serde: 'raw' }).f('q');
         ws._deliver({ uuid: last(), decoder: 0, data: ' {"a": 1}' });
         check((await text).a === 1, 'JSON text reply parsed');
 
-        const notJson = conn.rpc({ serde: 'raw' }).f('q');
+        const notJson = conn.rpc('svc', { serde: 'raw' }).f('q');
         ws._deliver({ uuid: last(), decoder: 0, data: '1x' });
         check((await notJson) instanceof Uint8Array, 'invalid JSON stays bytes');
 
-        const packed = conn.rpc().f(1, 'two');
+        const packed = conn.rpc('svc').f(1, 'two');
         ws._deliver({ uuid: last(), decoder: 3, raw: Array.from(_mp.encode([['ok'], {}])) });
         check((await packed) === 'ok', 'msgpack reply');
 
         let done = false;
-        const streaming = conn.stream().f([enc('a'), enc('b')]).then(() => { done = true; });
+        const streaming = conn.stream('svc').f([enc('a'), enc('b')]).then(() => { done = true; });
         await flush();
-        check(mock.sent[mock.sent.length - 1].func === 'f' && !done, 'first chunk waits');
+        check(mock.sent[mock.sent.length - 1].func === 'svc.f' && !done, 'first chunk waits');
         const firstChunk = last();
         ws._deliver({ uuid: firstChunk, decoder: 0, data: 'x' });
         await flush();
         check(last() !== firstChunk && !done, 'second chunk sent after the ack');
         ws._deliver({ uuid: last(), decoder: 0, data: 'x' });
         await streaming;
+    """)
+
+
+def test_generated_name_fits_the_handshake_limit():
+    _run("""
+        check(/^localhost-0x[0-9a-f]{8}$/.test(new DaffiClient().clientName), 'short host kept');
+        location.hostname = 'h'.repeat(100) + '.example.com';
+        const name = new DaffiClient().clientName;
+        check(name.length === 64, name);
+        check(/^h+-0x[0-9a-f]{8}$/.test(name), name);
     """)

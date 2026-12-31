@@ -15,10 +15,10 @@ SOCK = "/tmp/daffi_example.sock"
 
 
 if __name__ == "__main__":
-    client = Client(app_name="unix-client", transport=UnixTransport(SOCK))
-    conn = client.connect()
+    client = Client(client_name="unix-client")
+    conn = client.connect(UnixTransport(SOCK))
 
-    rpc = conn.rpc(timeout=5)
+    rpc = conn.rpc("health", timeout=5)
 
     for msg in ["hello", "world", "unix sockets are fast"]:
         result = rpc.ping(msg)

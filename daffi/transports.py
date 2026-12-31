@@ -3,7 +3,7 @@
 A :class:`~daffi.app.Router` or :class:`~daffi.app.Service` may own several
 transports.  They are not separate nodes: every accepted connection shares
 that process's membership, so a client that arrives on a Unix socket can call
-a worker that connected over TCP.
+a service that connected over TCP.
 
 TLS is configured per transport.  That lets one process listen on a TLS TCP
 port and a TLS (or plaintext) Unix socket at the same time, or use different

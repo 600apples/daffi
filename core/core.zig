@@ -117,8 +117,58 @@ const server_methods = [_]PyMethodDef{
     },
 };
 
+// The calls of a service, taken by its own workers.  Imported from
+// cffi/tasks.zig.  server_mode says which kind of handle conn_num is.
+
+const task_methods = [_]PyMethodDef{
+    .{
+        .ml_name  = "openTaskLane",
+        .ml_meth  = cffi.openTaskLane,
+        .ml_flags = 1,
+        .ml_doc   =
+            \\openTaskLane(server_mode, conn_num, service_name, max_pending, max_bytes) -> int
+            \\
+            \\Queue the calls to <service_name>.<method> apart from all others, for
+            \\takeTask().  Beyond the limits they are refused.
+        ,
+    },
+    .{
+        .ml_name  = "takeTask",
+        .ml_meth  = cffi.takeTask,
+        .ml_flags = 1,
+        .ml_doc   =
+            \\takeTask(server_mode, conn_num, lane, block) -> tuple | None | False
+            \\
+            \\The next call in the lane.  With block, wait for it without the GIL.
+            \\None: there is none, or wakeTaskLane() was called.  False: the lane or
+            \\the connection is closed.  Without block, a closed lane still gives
+            \\what is left in it.
+        ,
+    },
+    .{
+        .ml_name  = "wakeTaskLane",
+        .ml_meth  = cffi.wakeTaskLane,
+        .ml_flags = 1,
+        .ml_doc   =
+            \\wakeTaskLane(server_mode, conn_num, lane)
+            \\
+            \\End one waiting takeTask(), or the next one.
+        ,
+    },
+    .{
+        .ml_name  = "closeTaskLane",
+        .ml_meth  = cffi.closeTaskLane,
+        .ml_flags = 1,
+        .ml_doc   =
+            \\closeTaskLane(server_mode, conn_num, lane)
+            \\
+            \\End every waiting takeTask() of the lane; it gets no more calls.
+        ,
+    },
+};
+
 // Client-side methods
-// Imported from cffi/client.zig.  A Client (or a worker node that connects
+// Imported from cffi/client.zig.  A Client (or a Service that connects
 // through a Router) uses these to open connections, send calls, and poll for
 // responses or inbound callback tasks.
 
@@ -262,7 +312,7 @@ const client_methods = [_]PyMethodDef{
             \\setClientRequestFd(conn_num, fd)
             \\
             \\Register an eventfd or pipe write-end for a Client connection used
-            \\as a worker in a router topology.
+            \\as a service in a router topology.
             \\Called once after startClient() returns so the Python task dispatcher is
             \\notified immediately instead of relying on the 1 ms fallback poll.
         ,
@@ -387,7 +437,7 @@ test {
 }
 
 // ── Combined method table ─────────────────────────────────────────────────────
-var methods = server_methods ++ client_methods ++ util_methods ++ [_]PyMethodDef{
+var methods = server_methods ++ task_methods ++ client_methods ++ util_methods ++ [_]PyMethodDef{
     .{ .ml_name = null, .ml_meth = null, .ml_flags = 0, .ml_doc = null },
 };
 

@@ -10,11 +10,12 @@ returns msgpack-encoded responses — end-to-end binary serialisation.
 Run this first, then open index.html in a browser (via an HTTP server).
 """
 
-from daffi import Service, callback, TCPTransport
-from daffi import SerdeFormat, TCPTransport
+from daffi import Service, TCPTransport
+
+service = Service("demo")
 
 
-@callback
+@service.callback
 def compute(data: dict) -> dict:
     values = data.get("values", [])
     total = sum(values)
@@ -27,7 +28,7 @@ def compute(data: dict) -> dict:
     return result
 
 
-@callback
+@service.callback
 def echo(payload) -> object:
     print(f"[service] echo({payload!r})")
     return payload
@@ -36,10 +37,6 @@ def echo(payload) -> object:
 if __name__ == "__main__":
     transport = TCPTransport("127.0.0.1", 5011)
     transport.websocket_allowed_origins = ["*"]
-    svc = Service(
-        app_name="msgpack-service",
-        transport=transport,
-    )
-    svc.start()
+    service.start(transport)
     print("Service on ws://127.0.0.1:5011 — open index.html in a browser.")
-    svc.join()
+    service.join()

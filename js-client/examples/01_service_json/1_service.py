@@ -11,17 +11,19 @@ NOTE: the daffi server accepts both native TCP connections AND browser
 WebSocket connections on the same port — no extra gateway needed.
 """
 
-from daffi import Service, callback, TCPTransport
+from daffi import Service, TCPTransport
+
+service = Service("demo")
 
 
-@callback
+@service.callback
 def add(a: float, b: float) -> float:
     result = a + b
     print(f"[service] add({a}, {b}) = {result}")
     return result
 
 
-@callback
+@service.callback
 def greet(name: str) -> str:
     msg = f"Hello, {name}! — from daffi service"
     print(f"[service] greet({name!r})")
@@ -31,7 +33,6 @@ def greet(name: str) -> str:
 if __name__ == "__main__":
     transport = TCPTransport("127.0.0.1", 5010)
     transport.websocket_allowed_origins = ["*"]
-    svc = Service(app_name="json-service", transport=transport)
-    svc.start()
+    service.start(transport)
     print("Service on ws://127.0.0.1:5010 — open index.html in a browser.")
-    svc.join()
+    service.join()

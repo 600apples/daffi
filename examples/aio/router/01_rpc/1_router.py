@@ -5,7 +5,7 @@ AsyncRouter is the async counterpart of Router.  Because a router is a pure
 server that only forwards messages, its start/join/stop are the only methods
 you call, and all three are now coroutines.
 
-Start first, then run 2_worker.py, then 3_caller.py.
+Start first, then run 2_service.py, then 3_caller.py.
 """
 
 import asyncio
@@ -14,8 +14,8 @@ from daffi import TCPTransport
 
 
 async def main():
-    router = AsyncRouter(transport=TCPTransport("0.0.0.0", 6001))
-    await router.start()
+    router = AsyncRouter()
+    await router.start(TCPTransport("0.0.0.0", 6001))
     print("Router running on 0.0.0.0:6001 — press Ctrl+C to stop.")
     await router.join()
 

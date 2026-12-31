@@ -25,7 +25,7 @@ _PRELUDE = f"""
 import os, signal, sys, time
 # As in an interactive start; a background job inherits SIGINT ignored.
 signal.signal(signal.SIGINT, signal.default_int_handler)
-from daffi import Client, TCPTransport, dfcore
+from daffi import Client, dfcore
 from daffi import _signals
 dfcore.setRuntime({{runtime!r}})
 
@@ -38,7 +38,7 @@ def ctrl_c():
         return "interrupted"
 
 def client(name):
-    return Client(app_name=name, transport=TCPTransport("127.0.0.1", 1), runtime={{runtime!r}})
+    return Client(client_name=name)
 """
 
 

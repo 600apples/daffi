@@ -49,12 +49,8 @@ def test_js_listener_examples_allow_any_origin_for_browser_demos():
             continue
         if "TCPTransport(" not in text:
             continue
-        # Workers are native Clients — only listening nodes need origins.
-        if (
-            re.search(r"\bClient\s*\(", text)
-            and "Service(" not in text
-            and "Router(" not in text
-        ):
+        # A service on a router does not listen, so it needs no origins.
+        if "connect_to_router(" in text:
             continue
         listeners.append(path)
 

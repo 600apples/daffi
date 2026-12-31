@@ -3,12 +3,12 @@ aio/service/10_stream — Client side (async).
 
 Demonstrates two async streaming modes:
 
-  await conn.stream()         — awaits service ack before sending next chunk.
-                                Natural backpressure; producer never outruns
-                                the consumer.
+  stream()         — awaits service ack before sending next chunk.
+                     Natural backpressure; producer never outruns
+                     the consumer.
 
-  await conn.stream_nowait()  — fire-and-forget per chunk; no ack awaited.
-                                All chunks dispatched immediately.
+  stream_nowait()  — fire-and-forget per chunk; no ack awaited.
+                     All chunks dispatched immediately.
 
 The data source is an async generator, composing naturally with asyncio I/O.
 
@@ -38,19 +38,17 @@ async def data_source():
 
 
 async def main():
-    client = AsyncClient(
-        app_name="stream-client", transport=TCPTransport("0.0.0.0", 5010)
-    )
-    conn = await client.connect()
+    client = AsyncClient(client_name="stream-client")
+    conn = await client.connect(TCPTransport("127.0.0.1", 5010))
 
     print("\n── stream() — backpressure ──")
-    await conn.stream().receive_chunk(data_source())
+    await conn.stream("files").receive_chunk(data_source())
     print("[client] all chunks acknowledged.\n")
 
     await asyncio.sleep(1)
 
     print("── stream_nowait() — fire-and-forget ──")
-    await conn.stream_nowait().receive_chunk(data_source())
+    await conn.stream_nowait("files").receive_chunk(data_source())
     print("[client] all chunks dispatched (no ack waited).")
 
     await client.stop()

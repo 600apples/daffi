@@ -41,6 +41,7 @@ N = 100_000
 WARMUP = 20
 TIMEOUT = 30
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 
 
 def _free_port() -> int:
@@ -147,16 +148,15 @@ def bench_pyro5(data: dict) -> list[float]:
 
 def _proc_daffi(runtime: str, port: int) -> None:
     _silence_daffi(runtime)
-    from daffi import Service, TCPTransport, callback
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="pyro-cmp-svc", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), runtime=runtime)
     svc.join()
 
 
@@ -170,12 +170,10 @@ def bench_daffi_pickle(data: dict) -> list[float]:
     try:
         _wait_for_port(port)
         time.sleep(0.15)
-        client = Client(
-            app_name="pyro-cmp-cli",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
+        client = Client()
+        c = client.connect(TCPTransport(HOST, port), runtime=active_runtime()).rpc(
+            SERVICE, timeout=TIMEOUT, serde=SerdeFormat.PICKLE
         )
-        c = client.connect().rpc(timeout=TIMEOUT, serde=SerdeFormat.PICKLE)
         try:
             return _measure("daffi-pickle", lambda: c.echo(data))
         finally:

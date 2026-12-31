@@ -20,9 +20,8 @@ Each test fails on the behaviour that used to happen:
   (and the memory of the partial message) forever;
 * ``auth_token=`` did not exist: any process that could reach the port
   could call and take names;
-* every registered callback was offered by every node in the process;
-  ``callbacks=`` limits it;
-* ``rpc(receiver=[...])`` with a list was not supported;
+* every function registered anywhere in the process was offered by every node
+  in it; a service offers only its own;
 * a connect() the kernel refused at once waited out the connect timeout.
 """
 
@@ -41,11 +40,12 @@ import pytest
 
 from .conftest import (
     HOST,
+    proc_routed_service,
     proc_router,
     quiet_kill,
     silence_subprocess,
-    wait_for_members,
     wait_for_port,
+    wait_for_services,
 )
 from .test_hardening import pack_header
 from .test_review_fixes import (
@@ -66,47 +66,43 @@ SLOW = "slow-target"
 # ── subprocess targets ────────────────────────────────────────────────────────
 
 
-def _register_callbacks():
-    import time as _time
+def _slow_service():
+    from daffi import Service
 
-    from daffi import callback
+    svc = Service(SLOW)
 
-    @callback
+    @svc.callback
     def slow(tag, delay):
-        _time.sleep(delay)
+        time.sleep(delay)
         return tag
 
-    @callback
+    @svc.callback
     def add(a: int, b: int) -> int:
         return a + b
 
-    @callback
+    @svc.callback
     def sink(data):
         return None
+
+    return svc
 
 
 def _proc_slow_service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
-    from daffi import Service, TCPTransport
+    from daffi import TCPTransport
 
-    _register_callbacks()
-    svc = Service(
-        app_name=SLOW, workers=16, transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    svc.start()
+    svc = _slow_service()
+    svc.start(TCPTransport(HOST, port), workers=16, runtime=runtime)
     svc.join()
 
 
-def _proc_slow_worker(runtime: str, port: int) -> None:
+def _proc_slow_routed_service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
-    from daffi import Client, TCPTransport
+    from daffi import TCPTransport
 
-    _register_callbacks()
-    client = Client(
-        app_name=SLOW, workers=16, transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    client.connect()
-    client.join()
+    svc = _slow_service()
+    svc.connect_to_router(TCPTransport(HOST, port), workers=16, runtime=runtime)
+    svc.join()
 
 
 # ── a raw native peer ─────────────────────────────────────────────────────────
@@ -210,39 +206,47 @@ def _json(*args) -> bytes:
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 
-def _start(target, port: int, *members: str) -> mp.Process:
+def _start(target, port: int, *services: str) -> mp.Process:
     proc = mp.Process(target=target, args=(active_runtime(), port), daemon=True)
     proc.start()
     wait_for_port(port)
-    if members:
-        wait_for_members(port, set(members))
+    if services:
+        wait_for_services(port, *services)
     return proc
 
 
 @contextmanager
-def _client(port: int, name: str, *members: str):
+def _client(port: int, name: str, *services: str):
     from daffi import Client, TCPTransport
 
-    client = Client(
-        app_name=name, transport=TCPTransport(HOST, port), runtime=active_runtime()
-    )
-    conn = client.connect()
+    client = Client(client_name=name)
+    conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
     try:
-        if members:
-            conn.wait_for_members(*members, timeout=10)
+        if services:
+            conn.wait_for_services(*services, timeout=10)
         yield client, conn
     finally:
         client.stop()
 
 
+def _node_offering(port: int, method: str) -> str:
+    """The generated name of the one node that offers *method*.  A raw peer
+    must address it: a Router forwards by that name only."""
+    from daffi._rpc_proxy import nodes_offering
+
+    with _client(port, "node-finder", method.split(".")[0]) as (client, _):
+        (name,) = nodes_offering(client._conn_num, method, client.name)
+    return name
+
+
 def _start_router(port: int) -> list[mp.Process]:
     router = _start(proc_router, port)
-    worker = mp.Process(
-        target=_proc_slow_worker, args=(active_runtime(), port), daemon=True
+    service = mp.Process(
+        target=_proc_slow_routed_service, args=(active_runtime(), port), daemon=True
     )
-    worker.start()
-    wait_for_members(port, {SLOW})
-    return [worker, router]
+    service.start()
+    wait_for_services(port, SLOW)
+    return [service, router]
 
 
 @pytest.fixture
@@ -255,8 +259,8 @@ def slow_router(free_port):
 
 @pytest.fixture(params=["service", "router"])
 def node(request, free_port):
-    """``(process, port)`` of a Service, or of a Router with a worker, that
-    serves the callbacks of ``_register_callbacks`` as ``SLOW``."""
+    """``(process, port)`` of a Service, or of a Router with a service, that
+    serves the methods of ``_slow_service``."""
     if request.param == "service":
         procs = [_start(_proc_slow_service, free_port, SLOW)]
     else:
@@ -271,14 +275,15 @@ def node(request, free_port):
 
 def test_request_with_uuid_0_is_dropped(node):
     proc, port = node
+    target = _node_offering(port, f"{SLOW}.add")
     peer = RawPeer(port, "zero-uuid")
     try:
         peer.read_reply(1)
         peer.send(
             uuid=0,
             flag=FLAG_REQUEST,
-            receiver=SLOW,
-            func="add",
+            receiver=target,
+            func=f"{SLOW}.add",
             data=_json(1, 2),
             return_result=True,
         )
@@ -287,7 +292,7 @@ def test_request_with_uuid_0_is_dropped(node):
         peer.close()
     assert proc.is_alive(), f"died on a request with uuid 0 (exit {proc.exitcode})"
     with _client(port, "after-zero", SLOW) as (_, conn):
-        assert conn.rpc(timeout=10).add(2, 3) == 5
+        assert conn.rpc(SLOW, timeout=10).add(2, 3) == 5
 
 
 # ── 2. who may send and answer ────────────────────────────────────────────────
@@ -295,13 +300,16 @@ def test_request_with_uuid_0_is_dropped(node):
 
 def test_router_ignores_a_response_from_a_peer_it_did_not_ask(slow_router):
     _, port = slow_router
+    asked = _node_offering(port, f"{SLOW}.slow")
     forger = RawPeer(port, "forger")
     try:
         forger.read_reply(1)
         with _client(port, "victim", SLOW) as (_, conn):
             result: list = []
             caller = threading.Thread(
-                target=lambda: result.append(conn.rpc(timeout=10).slow("real", 1.0))
+                target=lambda: result.append(
+                    conn.rpc(SLOW, timeout=10).slow("real", 1.0)
+                )
             )
             caller.start()
             time.sleep(0.3)
@@ -311,20 +319,21 @@ def test_router_ignores_a_response_from_a_peer_it_did_not_ask(slow_router):
                     uuid=uuid,
                     flag=FLAG_RESPONSE,
                     receiver="victim",
-                    func="slow",
+                    func=f"{SLOW}.slow",
                     data=_json("forged"),
-                    transmitter=SLOW,
+                    transmitter=asked,
                 )
             caller.join(15)
             assert result == ["real"]
             # And nothing forged is parked for a later call either.
-            assert conn.rpc(timeout=10).slow("second", 0) == "second"
+            assert conn.rpc(SLOW, timeout=10).slow("second", 0) == "second"
     finally:
         forger.close()
 
 
 def test_request_under_another_peers_name_is_refused(node):
     _, port = node
+    target = _node_offering(port, f"{SLOW}.add")
     with _client(port, "real-owner", SLOW):
         impostor = RawPeer(port, "impostor")
         try:
@@ -332,8 +341,8 @@ def test_request_under_another_peers_name_is_refused(node):
             impostor.send(
                 uuid=5,
                 flag=FLAG_REQUEST,
-                receiver=SLOW,
-                func="add",
+                receiver=target,
+                func=f"{SLOW}.add",
                 data=_json(1, 2),
                 return_result=True,
                 transmitter="real-owner",
@@ -350,6 +359,7 @@ def test_reconnected_client_does_not_get_the_old_connections_replies(node):
     counter hands out again."""
     _, port = node
     name = "reconnecting"
+    target = _node_offering(port, f"{SLOW}.slow")
     old = RawPeer(port, name)
     try:
         old.read_reply(1)
@@ -357,16 +367,16 @@ def test_reconnected_client_does_not_get_the_old_connections_replies(node):
             old.send(
                 uuid=uuid,
                 flag=FLAG_REQUEST,
-                receiver=SLOW,
-                func="slow",
+                receiver=target,
+                func=f"{SLOW}.slow",
                 data=_json("old", 1.0),
                 return_result=True,
             )
         time.sleep(0.2)
         # Same name: the new connection takes over the old one's slot.
         with _client(port, name, SLOW) as (_, conn):
-            assert conn.rpc(timeout=10).slow("new", 2.0) == "new"
-            assert conn.rpc(timeout=10).add(1, 1) == 2
+            assert conn.rpc(SLOW, timeout=10).slow("new", 2.0) == "new"
+            assert conn.rpc(SLOW, timeout=10).add(1, 1) == 2
     finally:
         old.close()
 
@@ -397,7 +407,7 @@ def test_fragmented_websocket_message_arrives_intact(free_port, size):
     try:
         key = "".join(chr(ord("a") + i % 26) for i in range(size))
         data = _json(key)
-        message = _ws_request(21, SerdeFormat.JSON, "lookup", data, False)
+        message = _ws_request(21, SerdeFormat.JSON, f"{TARGET}.lookup", data, False)
         third = len(message) // 3
         parts = [message[:third], message[third : 2 * third], message[2 * third :]]
         with _websocket(free_port) as sock:
@@ -425,7 +435,7 @@ def test_stalled_peer_handshaking_again_does_not_freeze_routing(slow_router):
     stalled = RawPeer(port)
     stalled.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     stalled.name = "stalled"
-    stalled.handshake(["sink"])
+    stalled.handshake(["stalled.sink"])
     try:
         with (
             _client(port, "flooder", SLOW, "stalled") as (_, flooder),
@@ -436,16 +446,16 @@ def test_stalled_peer_handshaking_again_does_not_freeze_routing(slow_router):
             def flood():
                 try:
                     for _ in range(64):
-                        flooder.rpc_nowait(receiver="stalled").sink(blob)
+                        flooder.rpc_nowait("stalled").sink(blob)
                 except Exception:
                     pass
 
             threading.Thread(target=flood, daemon=True).start()
             time.sleep(0.8)  # the Router's write to the stalled peer blocks
-            stalled.handshake(["sink"], uuid=2)
+            stalled.handshake(["stalled.sink"], uuid=2)
             time.sleep(0.2)
             started = time.monotonic()
-            assert bystander.rpc(timeout=10).add(2, 2) == 4
+            assert bystander.rpc(SLOW, timeout=10).add(2, 2) == 4
             assert (
                 time.monotonic() - started < 2.5
             ), "routing waited for the stalled peer"
@@ -464,12 +474,8 @@ def _proc_origin_router(runtime: str, port: int) -> None:
 
     transport = TCPTransport(HOST, port)
     transport.websocket_allowed_origins = [APP_ORIGIN + "/"]
-    r = Router(
-        app_name="origin-router",
-        transport=transport,
-        runtime=runtime,
-    )
-    r.start()
+    r = Router()
+    r.start(transport, runtime=runtime)
     r.join()
 
 
@@ -527,8 +533,14 @@ def test_websocket_origin_allow_list(origin_router, origin, allowed):
 
 
 def test_origin_allow_list_does_not_affect_native_clients(origin_router):
-    with _client(origin_router, "origin-native"):
-        wait_for_members(origin_router, {"origin-native"})
+    from daffi._bindings import get_available_members
+
+    with (
+        _client(origin_router, "origin-native"),
+        _client(origin_router, "origin-observer") as (observer, _),
+    ):
+        names = {node["name"] for node in get_available_members(observer._conn_num)}
+        assert "origin-native" in names
 
 
 def test_websocket_allowed_origins_is_validated():
@@ -553,12 +565,8 @@ def _proc_star_origin_router(runtime: str, port: int) -> None:
     # Same allow-list the js-client examples use for browser demos.
     transport = TCPTransport(HOST, port)
     transport.websocket_allowed_origins = ["*"]
-    r = Router(
-        app_name="star-origin-router",
-        transport=transport,
-        runtime=runtime,
-    )
-    r.start()
+    r = Router()
+    r.start(transport, runtime=runtime)
     r.join()
 
 
@@ -599,12 +607,13 @@ def _wait_closed(sock: socket.socket, timeout: float) -> bool:
 def test_stalled_half_sent_message_closes_only_that_connection(free_port, monkeypatch):
     monkeypatch.setenv("DAFFI_FRAME_STALL_MS", "1000")
     proc = _start(_proc_slow_service, free_port, SLOW)
+    target = _node_offering(free_port, f"{SLOW}.sink")
     idle = RawPeer(free_port, "idle-peer")
     staller = RawPeer(free_port, "stall-peer")
     try:
         idle.read_reply(1)
         staller.read_reply(1)
-        metadata = f"stall-peer|{SLOW}|sink".encode()
+        metadata = f"stall-peer|{target}|{SLOW}.sink".encode()
         body = metadata + b"x" * (1024 * 1024)
         header = pack_header(
             uuid=5,
@@ -623,8 +632,8 @@ def test_stalled_half_sent_message_closes_only_that_connection(free_port, monkey
         idle.send(
             uuid=7,
             flag=FLAG_REQUEST,
-            receiver=SLOW,
-            func="add",
+            receiver=target,
+            func=f"{SLOW}.add",
             data=_json(1, 2),
             return_result=True,
         )
@@ -644,13 +653,10 @@ _token_seq = iter(range(1, 10_000))
 
 def _proc_token_service(runtime: str, path: str) -> None:
     silence_subprocess(runtime)
-    from daffi import Service, UnixTransport
+    from daffi import UnixTransport
 
-    _register_callbacks()
-    svc = Service(
-        app_name=SLOW, transport=UnixTransport(path), runtime=runtime, auth_token=TOKEN
-    )
-    svc.start()
+    svc = _slow_service()
+    svc.start(UnixTransport(path), runtime=runtime, auth_token=TOKEN)
     svc.join()
 
 
@@ -658,26 +664,18 @@ def _proc_token_router(runtime: str, path: str) -> None:
     silence_subprocess(runtime)
     from daffi import Router, UnixTransport
 
-    r = Router(
-        app_name="token-router",
-        transport=UnixTransport(path),
-        runtime=runtime,
-        auth_token=TOKEN,
-    )
-    r.start()
+    r = Router()
+    r.start(UnixTransport(path), runtime=runtime, auth_token=TOKEN)
     r.join()
 
 
-def _proc_token_worker(runtime: str, path: str) -> None:
+def _proc_token_routed_service(runtime: str, path: str) -> None:
     silence_subprocess(runtime)
-    from daffi import Client, UnixTransport
+    from daffi import UnixTransport
 
-    _register_callbacks()
-    client = Client(
-        app_name=SLOW, transport=UnixTransport(path), runtime=runtime, auth_token=TOKEN
-    )
-    client.connect()
-    client.join()
+    svc = _slow_service()
+    svc.connect_to_router(UnixTransport(path), runtime=runtime, auth_token=TOKEN)
+    svc.join()
 
 
 def _wait_unix(path: str, timeout: float = 15.0) -> None:
@@ -689,18 +687,10 @@ def _wait_unix(path: str, timeout: float = 15.0) -> None:
     raise TimeoutError(f"Unix socket {path} did not appear within {timeout}s")
 
 
-def _wait_unix_members(path: str, names, timeout: float = 15.0) -> None:
-    from daffi import Client, UnixTransport
-
-    client = Client(
-        app_name="token-probe",
-        transport=UnixTransport(path),
-        runtime=active_runtime(),
-        auth_token=TOKEN,
-    )
-    conn = client.connect()
+def _wait_unix_services(path: str, *services: str, timeout: float = 15.0) -> None:
+    client, conn = _token_connect(path, "token-probe", TOKEN)
     try:
-        conn.wait_for_members(*names, timeout=timeout)
+        conn.wait_for_services(*services, timeout=timeout)
     finally:
         client.stop()
 
@@ -727,11 +717,13 @@ def token_node(request):
     if request.param == "router":
         procs.append(
             mp.Process(
-                target=_proc_token_worker, args=(active_runtime(), path), daemon=True
+                target=_proc_token_routed_service,
+                args=(active_runtime(), path),
+                daemon=True,
             )
         )
         procs[1].start()
-        _wait_unix_members(path, {SLOW})
+        _wait_unix_services(path, SLOW)
     yield path
     for proc in procs:
         quiet_kill(proc)
@@ -741,23 +733,21 @@ def token_node(request):
         pass
 
 
-def _token_client(path: str, name: str, token):
+def _token_connect(path: str, name: str, token):
     from daffi import Client, UnixTransport
 
-    return Client(
-        app_name=name,
-        transport=UnixTransport(path),
-        runtime=active_runtime(),
-        auth_token=token,
+    client = Client(client_name=name)
+    conn = client.connect(
+        UnixTransport(path), runtime=active_runtime(), auth_token=token
     )
+    return client, conn
 
 
 def test_client_with_the_token_is_served(token_node):
-    client = _token_client(token_node, "token-ok", TOKEN)
-    conn = client.connect()
+    client, conn = _token_connect(token_node, "token-ok", TOKEN)
     try:
-        conn.wait_for_members(SLOW, timeout=15)
-        assert conn.rpc(timeout=10).add(2, 3) == 5
+        conn.wait_for_services(SLOW, timeout=15)
+        assert conn.rpc(SLOW, timeout=10).add(2, 3) == 5
     finally:
         client.stop()
 
@@ -766,27 +756,24 @@ def test_client_with_the_token_is_served(token_node):
 def test_client_without_the_token_is_refused(token_node, token):
     from daffi.exceptions import InitializationError
 
-    client = _token_client(token_node, "token-bad", token)
     with pytest.raises(InitializationError, match="Unauthorized"):
-        client.connect()
-    client.stop()
+        _token_connect(token_node, "token-bad", token)
 
 
 def test_refused_peer_cannot_call_or_take_over_a_name(token_node):
     """Without the token a peer is never registered: its requests are
-    refused, and handshaking under a member's name does not evict it."""
-    good = _token_client(token_node, "token-member", TOKEN)
-    conn = good.connect()
+    refused, and handshaking under a client's name does not evict it."""
+    good, conn = _token_connect(token_node, "token-owner", TOKEN)
     try:
-        conn.wait_for_members(SLOW, timeout=15)
-        peer = RawPeer(token_node, "token-member")
+        conn.wait_for_services(SLOW, timeout=15)
+        peer = RawPeer(token_node, "token-owner")
         try:
             flag, data = peer.read_reply(1)
             assert b"Unauthorized" in data
             assert _wait_closed(peer.sock, 5), "the refused connection stayed open"
         finally:
             peer.close()
-        assert conn.rpc(timeout=10).add(1, 1) == 2
+        assert conn.rpc(SLOW, timeout=10).add(1, 1) == 2
     finally:
         good.stop()
 
@@ -796,16 +783,13 @@ def test_async_client_sends_the_token(token_node):
     from daffi.aio import AsyncClient
 
     async def main():
-        client = AsyncClient(
-            app_name="token-async",
-            transport=UnixTransport(token_node),
-            runtime=active_runtime(),
-            auth_token=TOKEN,
+        client = AsyncClient()
+        conn = await client.connect(
+            UnixTransport(token_node), runtime=active_runtime(), auth_token=TOKEN
         )
-        conn = await client.connect()
         try:
-            await conn.wait_for_members(SLOW, timeout=15)
-            assert await conn.rpc(timeout=10).add(4, 4) == 8
+            await conn.wait_for_services(SLOW, timeout=15)
+            assert await conn.rpc(SLOW, timeout=10).add(4, 4) == 8
         finally:
             await client.stop()
 
@@ -815,14 +799,15 @@ def test_async_client_sends_the_token(token_node):
 
 
 def test_auth_token_is_validated():
-    from daffi import Client, TCPTransport, UnixTransport
+    from daffi import Client, UnixTransport
     from daffi.exceptions import InitializationError
 
     for bad in ("", 123, b"bytes", "a\0b"):
-        with pytest.raises(InitializationError):
-            Client(
-                app_name="x",
-                transport=UnixTransport("/tmp/daffi-token-check.sock"),
+        # Nobody listens there: only the message tells the two errors apart.
+        with pytest.raises(InitializationError, match="auth_token must be"):
+            Client().connect(
+                UnixTransport("/tmp/daffi-token-check.sock"),
+                runtime=active_runtime(),
                 auth_token=bad,
             )
 
@@ -832,57 +817,50 @@ def test_tcp_auth_token_requires_tls():
     from daffi.exceptions import InitializationError
 
     with pytest.raises(InitializationError, match="tls=True"):
-        Service(
-            app_name="x",
-            transport=TCPTransport(HOST, 1),
-            runtime=active_runtime(),
-            auth_token=TOKEN,
+        Service("x").start(
+            TCPTransport(HOST, 1), runtime=active_runtime(), auth_token=TOKEN
         )
     with pytest.raises(InitializationError, match="tls=True"):
-        Client(
-            app_name="x",
-            transport=TCPTransport(HOST, 1),
-            runtime=active_runtime(),
-            auth_token=TOKEN,
+        Client().connect(
+            TCPTransport(HOST, 1), runtime=active_runtime(), auth_token=TOKEN
         )
 
 
-# ── 8. callbacks= offers only the listed callbacks ────────────────────────────
+# ── 8. a service offers only its own functions ────────────────────────────────
 
 ONLY_ADD = "only-add"
 
 
+def _only_add_service():
+    from daffi import Service
+
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    def slow(tag, delay):
+        return tag
+
+    # In the same process, but not running.
+    Service("not-running", callbacks=[slow])
+    return Service(ONLY_ADD, callbacks=[add])
+
+
 def _proc_only_add_service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
-    from daffi import Service, TCPTransport
+    from daffi import TCPTransport
 
-    _register_callbacks()
-    svc = Service(
-        app_name=ONLY_ADD,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-        callbacks=["add"],
-    )
-    svc.start()
+    svc = _only_add_service()
+    svc.start(TCPTransport(HOST, port), runtime=runtime)
     svc.join()
 
 
-def _proc_only_add_worker(runtime: str, port: int) -> None:
+def _proc_only_add_routed_service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
-    from daffi import Client, TCPTransport
+    from daffi import TCPTransport
 
-    _register_callbacks()
-    from daffi.registry._executor_registry import EXECUTOR_REGISTRY
-
-    add = EXECUTOR_REGISTRY.get("add").func
-    client = Client(
-        app_name=ONLY_ADD,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-        callbacks=[add],
-    )
-    client.connect()
-    client.join()
+    svc = _only_add_service()
+    svc.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
+    svc.join()
 
 
 @pytest.fixture(params=["service", "router"])
@@ -892,134 +870,116 @@ def only_add(request, free_port):
     else:
         procs = [
             _start(proc_router, free_port),
-            _start(_proc_only_add_worker, free_port),
+            _start(_proc_only_add_routed_service, free_port),
         ]
-        wait_for_members(free_port, {ONLY_ADD})
+        wait_for_services(free_port, ONLY_ADD)
     yield free_port
     for proc in procs:
         quiet_kill(proc)
 
 
-def test_only_the_listed_callbacks_are_offered(only_add):
+@pytest.mark.parametrize("service_name", [ONLY_ADD, "not-running"])
+def test_only_the_listed_callbacks_are_offered(only_add, service_name):
     with _client(only_add, "only-add-caller", ONLY_ADD) as (_, conn):
-        assert conn.rpc(timeout=10).add(2, 2) == 4
+        assert conn.rpc(ONLY_ADD, timeout=10).add(2, 2) == 4
 
+    target = _node_offering(only_add, f"{ONLY_ADD}.add")
     peer = RawPeer(only_add, "only-add-raw")
     try:
         peer.read_reply(1)
         peer.send(
             uuid=9,
             flag=FLAG_REQUEST,
-            receiver=ONLY_ADD,
-            func="slow",
+            receiver=target,
+            func=f"{service_name}.slow",
             data=_json("x", 0),
             return_result=True,
         )
         flag, data = peer.read_reply(9)
         assert flag == FLAG_ERROR
-        # The Service refuses it itself; the Router already knows the worker
+        # The Service refuses it itself; the Router already knows the service
         # never announced it.
-        assert b"is not registered" in data or b"ReceiverNotFound" in data
+        assert b"is not offered" in data or b"ReceiverNotFound" in data
     finally:
         peer.close()
 
 
 def test_callbacks_is_validated():
-    from daffi import Client, TCPTransport
+    from daffi import Service
     from daffi.exceptions import InitializationError
 
     for bad in ("add", [1], [""], 5):
         with pytest.raises(InitializationError):
-            Client(app_name="x", transport=TCPTransport(HOST, 1), callbacks=bad)
+            Service("x", callbacks=bad)
 
 
-# ── 9. rpc(receiver=[...]) goes to one of the listed workers ──────────────────
+# ── 9. a service or node that is not there ─────────────────────────────────────
 
-LISTED = ("listed-a", "listed-b")
-
-
-def _proc_named_worker(runtime: str, port: int, name: str) -> None:
-    silence_subprocess(runtime)
-    from daffi import Client, TCPTransport, callback
-
-    @callback
-    def whoami():
-        return name
-
-    client = Client(app_name=name, transport=TCPTransport(HOST, port), runtime=runtime)
-    client.connect()
-    client.join()
+NAMED = ("named-a", "named-b")
 
 
 @pytest.fixture
-def listed_workers(free_port):
+def named_services(free_port):
     procs = [_start(proc_router, free_port)]
-    for name in LISTED:
+    for name in NAMED:
         proc = mp.Process(
-            target=_proc_named_worker,
+            target=proc_routed_service,
             args=(active_runtime(), free_port, name),
             daemon=True,
         )
         proc.start()
         procs.append(proc)
-    wait_for_members(free_port, set(LISTED))
+    wait_for_services(free_port, *NAMED)
     yield free_port
     for proc in procs:
         quiet_kill(proc)
 
 
-def test_rpc_to_a_list_of_receivers(listed_workers):
+def test_rpc_to_a_service_nobody_offers(named_services):
     from daffi.exceptions import TransmissionFailure
 
-    with _client(listed_workers, "list-caller", *LISTED) as (_, conn):
-        both = conn.rpc(timeout=10, receiver=list(LISTED))
-        assert {both.whoami() for _ in range(4)} == set(LISTED)
-
-        some_gone = conn.rpc(timeout=10, receiver=["listed-gone", "listed-b"])
-        assert {some_gone.whoami() for _ in range(4)} == {"listed-b"}
-        conn.rpc_nowait(receiver=["listed-gone", "listed-a"]).whoami()
-
+    with _client(named_services, "gone-caller", *NAMED) as (_, conn):
         with pytest.raises(TransmissionFailure):
-            conn.rpc(timeout=10, receiver=["listed-gone"]).whoami()
-        with pytest.raises(ValueError):
-            conn.rpc(receiver=[])
-        with pytest.raises(TypeError):
-            conn.rpc(receiver=5)
+            conn.rpc("named-gone", timeout=10).echo(1)
+        with pytest.raises(TransmissionFailure):
+            conn.rpc_nowait("named-gone").echo(1)
+        for bad in ("", 5, ["named-a"]):
+            with pytest.raises(ValueError):
+                conn.rpc(bad)
+        assert conn.rpc("named-a", timeout=10).echo(1) == 1
 
 
-def test_missing_members_names_only_the_absent_peers(listed_workers):
+def test_missing_members_names_only_the_absent_peers(named_services):
     from daffi import dfcore
 
-    with _client(listed_workers, "member-checker", *LISTED) as (client, _):
+    a, b = (_node_offering(named_services, f"{name}.echo") for name in NAMED)
+    with _client(named_services, "peer-checker", *NAMED) as (client, _):
         conn_num = client._conn_num
-        assert dfcore.missingMembers(conn_num, {"listed-a", "listed-b"}) == []
-        assert dfcore.missingMembers(conn_num, ["listed-a", "listed-gone"]) == [
-            "listed-gone"
-        ]
+        assert dfcore.missingMembers(conn_num, {a, b}) == []
+        assert dfcore.missingMembers(conn_num, [a, "node-gone"]) == ["node-gone"]
         with pytest.raises(TypeError):
             dfcore.missingMembers(conn_num, [1])
 
 
-def test_async_rpc_to_a_list_of_receivers(listed_workers):
+def test_async_rpc_to_a_service_nobody_offers(named_services):
     import asyncio
 
     from daffi import TCPTransport
     from daffi.aio import AsyncClient
+    from daffi.exceptions import TransmissionFailure
 
     async def main():
-        client = AsyncClient(
-            app_name="list-async",
-            transport=TCPTransport(HOST, listed_workers),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, named_services), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
-            await conn.wait_for_members(*LISTED, timeout=15)
-            both = conn.rpc(timeout=10, receiver=list(LISTED))
-            assert {await both.whoami() for _ in range(4)} == set(LISTED)
-            some_gone = conn.rpc(timeout=10, receiver=("listed-gone", "listed-a"))
-            assert await some_gone.whoami() == "listed-a"
-            await conn.rpc_nowait(receiver=["listed-gone", "listed-b"]).whoami()
+            await conn.wait_for_services(*NAMED, timeout=15)
+            with pytest.raises(TransmissionFailure):
+                await conn.rpc("named-gone", timeout=10).echo(1)
+            with pytest.raises(TransmissionFailure):
+                await conn.rpc_nowait("named-gone").echo(1)
+            assert await conn.rpc("named-a", timeout=10).echo(1) == 1
         finally:
             await client.stop()
 
@@ -1035,14 +995,10 @@ def test_connect_refused_by_the_kernel_fails_at_once(runtime):
 
     # TCP to a multicast address is refused by connect() itself; poll() on that
     # socket used to wait out the whole 15 s connect timeout.
-    client = Client(
-        app_name="multicast-caller",
-        transport=TCPTransport("224.0.0.1", 80),
-        runtime=runtime,
-    )
+    client = Client()
     start = time.monotonic()
     with pytest.raises(InitializationError) as info:
-        client.connect()
+        client.connect(TCPTransport("224.0.0.1", 80), runtime=runtime)
     assert time.monotonic() - start < 5
     assert "timed out" not in str(info.value)
 
@@ -1052,26 +1008,21 @@ def test_connect_refused_by_the_kernel_fails_at_once(runtime):
 
 def test_unresolvable_tcp_host_is_not_taken_for_a_socket_path(tmp_path, monkeypatch):
     from daffi import Client, Service, TCPTransport
+    from daffi.exceptions import InitializationError
 
     monkeypatch.chdir(tmp_path)
     host = "no-such-host.invalid"
     (tmp_path / host).write_text("keep me")
 
-    service = Service(
-        app_name="dns-svc", transport=TCPTransport(host, 4999), runtime=active_runtime()
-    )
-    with pytest.raises(Exception):
-        service.start()
+    service = Service("dns-svc")
+    with pytest.raises(InitializationError):
+        service.start(TCPTransport(host, 4999), runtime=active_runtime())
     service.stop()
     assert (tmp_path / host).read_text() == "keep me"
 
     (tmp_path / host).unlink()
-    client = Client(
-        app_name="dns-client",
-        transport=TCPTransport(host, 4999),
-        runtime=active_runtime(),
-    )
-    with pytest.raises(Exception):
-        client.connect()
+    client = Client()
+    with pytest.raises(InitializationError):
+        client.connect(TCPTransport(host, 4999), runtime=active_runtime())
     client.stop()
     assert not (tmp_path / host).exists()

@@ -25,7 +25,7 @@ JSON                       : "x" * N  — N-char ASCII string echoed back
 
 Key differences vs. the sync version
 --------------------------------------
-* Subprocess servers/workers run ``asyncio.run()`` with ``Async*`` classes.
+* Subprocess services and routers run ``asyncio.run()`` with ``Async*`` classes.
 * ``_bench_size`` is an ``async def`` — each round-trip is ``await``ed.
 * Both layouts use a single event loop in the measurement process.
 
@@ -61,6 +61,7 @@ if _PROJECT_ROOT not in sys.path:
 # ── constants ──────────────────────────────────────────────────────────────────
 
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 TIMEOUT = 120
 
 MAX_BYTES_MESSAGE = (1 << 25) - 1
@@ -173,19 +174,16 @@ def _proc_service(runtime: str, host: str, port: int) -> None:
     _silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, TCPTransport
+        from daffi import TCPTransport
         from daffi.aio import AsyncService
 
-        @callback
+        svc = AsyncService(SERVICE)
+
+        @svc.callback
         async def echo(payload):
             return payload
 
-        svc = AsyncService(
-            app_name="bigmsg-svc-aio",
-            transport=TCPTransport(host, port),
-            runtime=runtime,
-        )
-        await svc.start()
+        await svc.start(TCPTransport(host, port), runtime=runtime)
         await svc.join()
 
     asyncio.run(_main())
@@ -198,35 +196,28 @@ def _proc_router(runtime: str, host: str, port: int) -> None:
         from daffi.aio import AsyncRouter
         from daffi import TCPTransport
 
-        r = AsyncRouter(
-            app_name="bigmsg-router-aio",
-            transport=TCPTransport(host, port),
-            runtime=runtime,
-        )
-        await r.start()
+        r = AsyncRouter()
+        await r.start(TCPTransport(host, port), runtime=runtime)
         await r.join()
 
     asyncio.run(_main())
 
 
-def _proc_worker(runtime: str, host: str, port: int) -> None:
+def _proc_routed_service(runtime: str, host: str, port: int) -> None:
     _silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncClient
+        from daffi import TCPTransport
+        from daffi.aio import AsyncService
 
-        @callback
+        service = AsyncService(SERVICE)
+
+        @service.callback
         async def echo(payload):
             return payload
 
-        client = AsyncClient(
-            app_name="bigmsg-worker-aio",
-            transport=TCPTransport(host, port),
-            runtime=runtime,
-        )
-        await client.connect()
-        await client.join()
+        await service.connect_to_router(TCPTransport(host, port), runtime=runtime)
+        await service.join()
 
     asyncio.run(_main())
 
@@ -316,7 +307,7 @@ async def _run_all_formats(conn, layout_name: str) -> None:
         first_format = False
 
         serde = getattr(SerdeFormat, serde_attr)
-        proxy = conn.rpc(timeout=TIMEOUT, serde=serde)
+        proxy = conn.rpc(SERVICE, timeout=TIMEOUT, serde=serde)
 
         for size_label, n_bytes in sizes:
             payload = payload_fn(n_bytes)
@@ -343,12 +334,8 @@ async def bench_direct() -> None:
         _wait_for_port(port)
         await asyncio.sleep(0.15)
 
-        client = AsyncClient(
-            app_name="bigmsg-direct-caller-aio",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = await client.connect()
+        client = AsyncClient()
+        conn = await client.connect(TCPTransport(HOST, port), runtime=active_runtime())
         try:
             await _run_all_formats(conn, "Direct (AsyncClient → AsyncService)")
         finally:
@@ -367,24 +354,20 @@ async def bench_via_router() -> None:
         target=_proc_router, args=(active_runtime(), HOST, port), daemon=True
     )
     wproc = mp.Process(
-        target=_proc_worker, args=(active_runtime(), HOST, port), daemon=True
+        target=_proc_routed_service, args=(active_runtime(), HOST, port), daemon=True
     )
 
     rproc.start()
     try:
         _wait_for_port(port)
         wproc.start()
-        await asyncio.sleep(0.5)
 
-        client = AsyncClient(
-            app_name="bigmsg-router-caller-aio",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = await client.connect()
+        client = AsyncClient()
+        conn = await client.connect(TCPTransport(HOST, port), runtime=active_runtime())
         try:
+            await conn.wait_for_services(SERVICE, timeout=30)
             await _run_all_formats(
-                conn, "Via Router (AsyncClient → AsyncRouter → AsyncWorker)"
+                conn, "Via Router (AsyncClient → AsyncRouter → AsyncService)"
             )
         finally:
             await client.stop()

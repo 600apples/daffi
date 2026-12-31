@@ -8,15 +8,16 @@ for direct **Client → Service** communication.  Run the numbered files in orde
 | # | Folder | What it shows |
 |---|--------|---------------|
 | 01 | `01_rpc/` | Basic blocking RPC call |
-| 03 | `03_class_callbacks/` | Class-based callbacks and `@local` |
+| 03 | `03_class_service/` | A service class with state, and `@local` |
 | 04 | `04_serde_pickle/` | PICKLE — Python dataclasses and Enums |
 | 05 | `05_serde_json/` | JSON — language-agnostic plain dicts |
 | 06 | `06_serde_opaque/` | OPAQUE — raw bytes, zero-copy |
 | 07 | `07_serde_msgpack/` | MSGPACK — compact binary encoding |
 | 08 | `08_unix_socket/` | Unix domain socket transport |
-| 09 | `09_events/` | `add_event_handler()` — connect/disconnect events |
+| 09 | `09_events/` | `on_member_added` / `on_member_removed` — connect/disconnect events |
 | 10 | `10_stream/` | Generator streaming with `stream()` / `stream_nowait()` |
 | 11 | `11_multitransport/` | One Service on TCP and a Unix socket |
+| 12 | `12_service_group/` | `ServiceGroup` — several services on one endpoint |
 
 ## Quick Start
 
@@ -40,35 +41,39 @@ python examples/service/01_rpc/2_client.py
 ## API Reference
 
 ```python
-from daffi import Service, Client, callback, TCPTransport
-from daffi.registry import local
-from daffi import SerdeFormat
+from daffi import Client, SerdeFormat, Service, TCPTransport, local
 
-# --- Service side ---
-@callback
-def my_func(x: int) -> int: ...
+# --- Service side: a class ---
+class CalcService(Service):
+    service_name = "calc"        # default: the class name
 
-@callback
-class MyClass:
-    def method(self, x): ...
+    def square(self, x: int) -> int:
+        return x * x
+
     @local
-    def internal(self): ...   # not exported
+    def internal(self): ...      # not offered to clients
 
-svc = Service(app_name="my-svc", transport=TCPTransport("127.0.0.1", 5000))
-svc.add_event_handler(lambda e: print(e))
-svc.start()
-svc.join()
+service = CalcService()
+service.start(TCPTransport("127.0.0.1", 5000))
+service.join()
+
+# --- or functions ---
+health = Service("health")       # or: Service("health", callbacks=[ping])
+
+@health.callback
+def ping() -> str:
+    return "pong"
 
 # --- Client side ---
-client = Client(app_name="my-client", transport=TCPTransport("127.0.0.1", 5000))
-conn = client.connect()
+client = Client(client_name="my-client", serde=SerdeFormat.JSON)
+conn = client.connect(TCPTransport("127.0.0.1", 5000))
 
-rpc          = conn.rpc(timeout=5)                       # blocking, one worker
-rpc_nowait   = conn.rpc_nowait()                         # fire-and-forget
-cast         = conn.cast(timeout=5)                      # blocking broadcast
-cast_nowait  = conn.cast_nowait()                        # fire-and-forget broadcast
+conn.rpc("calc", timeout=5).square(4)        # wait for the result → 16
+conn.rpc_nowait("calc").square(4)            # do not wait
+conn.stream("files").receive_chunk(chunks)   # a generator, chunk by chunk
 
-result  = rpc.my_func(42)
-results = cast.my_func(42)   # {service_name: result}
+calc = conn.bind("calc")                     # the same without the name
+calc.rpc(timeout=5).square(4)
+
 client.stop()
 ```

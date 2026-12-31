@@ -12,45 +12,46 @@ Requires Python 3.10 or newer. Linux and macOS are supported.
 
 ## Quick start — direct communication
 
-1. Create a `Service` instance.
+1. Create a `Service`. Every public method of the class can be called remotely.
 
 `service.py`:
 
 ```python
-from daffi import Service, callback, TCPTransport
+from daffi import Service, TCPTransport
 
-@callback
-def add(a: float, b: float) -> float:
-    return a + b
+class CalcService(Service):
+    service_name = "calc"
 
-@callback
-def greet(name: str) -> str:
-    return f"Hello, {name}!"
+    def add(self, a: float, b: float) -> float:
+        return a + b
 
-svc = Service(app_name="my-service", transport=TCPTransport("127.0.0.1", 5000))
-svc.start()
-svc.join()  # block until svc.stop() is called
+    def greet(self, name: str) -> str:
+        return f"Hello, {name}!"
+
+service = CalcService()
+service.start(TCPTransport("127.0.0.1", 5000))
+service.join()  # block until Ctrl+C or service.stop()
 ```
 
-2. Connect a `Client` to the Service.
+2. Connect a `Client` and name the service in each call.
 
 `client.py`:
 
 ```python
 from daffi import Client, TCPTransport
 
-client = Client(app_name="my-client", transport=TCPTransport("127.0.0.1", 5000))
-conn = client.connect()
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 5000))
 
-result = conn.rpc().add(1, 2)         # → 3.0
-greeting = conn.rpc().greet("Alice")  # → "Hello, Alice!"
+result = conn.rpc("calc").add(1, 2)         # → 3
+greeting = conn.rpc("calc").greet("Alice")  # → "Hello, Alice!"
 
 client.stop()
 ```
 
 3. Run the example.
 
-Start the Service first:
+Start the service first:
 
 ```bash
 python service.py
@@ -64,60 +65,65 @@ python client.py
 
 ---
 
-## Distributed architecture — Router and Workers
+## Distributed architecture — Router and Services
 
-1. Start a `Router` instance.
+1. Start a `Router`.
 
 `router.py`:
 
 ```python
 from daffi import Router, TCPTransport
 
-router = Router(transport=TCPTransport("127.0.0.1", 6000))
-router.start()
+router = Router()
+router.start(TCPTransport("127.0.0.1", 6000))
 router.join()
 ```
 
-2. Register a worker.
+2. Connect a service to the Router. A service can also be made of plain functions.
 
-`worker.py`:
+`service.py`:
 
 ```python
-from daffi import Client, callback, TCPTransport
+from daffi import Service, TCPTransport
 
-@callback
+tasks = Service("tasks")
+
+@tasks.callback
 def process(task: str) -> str:
     return f"done: {task}"
 
-client = Client(app_name="worker-1", transport=TCPTransport("127.0.0.1", 6000))
-client.connect()
-client.join()  # block until Ctrl+C / SIGTERM
+tasks.connect_to_router(TCPTransport("127.0.0.1", 6000))
+tasks.join()  # block until Ctrl+C
 ```
 
-3. Create a caller.
+3. Create a client.
 
 `caller.py`:
 
 ```python
 from daffi import Client, TCPTransport
 
-client = Client(app_name="caller", transport=TCPTransport("127.0.0.1", 6000))
-conn = client.connect()
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 6000))
 
-# RPC — routed to one worker (round-robin if many workers expose the same function)
-result = conn.rpc().process("job-42")
+# One running copy of the service; several copies take turns.
+result = conn.rpc("tasks").process("job-42")
 
-# Cast — sent to all workers, returns {worker_name: result}
-all_results = conn.cast().process("broadcast-job")
+# Every running copy of the service: {copy id: result}
+all_results = conn.broadcast("tasks").process("job-43")
 
 client.stop()
 ```
+
+Start `service.py` in several terminals to run several copies.
 
 ---
 
 ## What just happened?
 
-1. The listener (`Service` or `Router`) starts accepting connections on the transport.
-2. `@callback` registers functions at import time; they are advertised during the handshake.
-3. `Client.connect()` completes the handshake and returns a connection handle.
-4. `conn.rpc()` / `conn.cast()` return proxies — attribute access invokes the remote function.
+1. A stand-alone service, or the Router, listens on the transport. Behind a Router, a service connects instead of listening.
+2. A service has a name and offers methods: the public methods of its class, or the functions given to it.
+3. `Client.connect()` completes the handshake and returns a connection.
+4. `conn.rpc("calc")` names the service. The method you call on it runs remotely.
+
+Next: [Services](usage/service.md), [Router and services](usage/router.md), [Communication patterns](usage/call-styles.md).

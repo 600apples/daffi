@@ -1,7 +1,8 @@
 """
 aio/service/09_events — Client side (async).
 
-AsyncClient can subscribe to membership events via add_event_handler().
+AsyncClient can subscribe to membership events via on_member_added and
+on_member_removed.
 The async handler fires when the service connects or disconnects.
 
 Run 1_service.py first.
@@ -13,19 +14,19 @@ from daffi import TCPTransport
 
 
 async def main():
-    async def on_event(event: dict) -> None:
-        name = event["member"]
-        status = event["type"]  # "connected" or "disconnected"
-        print(f"[client] event: {name!r} → {status}")
+    client = AsyncClient(client_name="event-client")
 
-    client = AsyncClient(
-        app_name="event-client", transport=TCPTransport("0.0.0.0", 5009)
-    )
-    client.add_event_handler(on_event)
+    @client.on_member_added
+    async def joined(name: str) -> None:
+        print(f"[client] {name!r} connected")
 
-    conn = await client.connect()
+    @client.on_member_removed
+    async def left(name: str) -> None:
+        print(f"[client] {name!r} disconnected")
 
-    result = await conn.rpc(timeout=5).ping("hello")
+    conn = await client.connect(TCPTransport("127.0.0.1", 5009))
+
+    result = await conn.rpc("health", timeout=5).ping("hello")
     print(f"rpc: ping('hello') = {result!r}")
 
     await asyncio.sleep(0.2)

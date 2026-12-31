@@ -1,192 +1,237 @@
-# Router and workers
+# Router and services
 
-![Distributed communication](../images/distributed_worker_arch.png)
+![Distributed communication](../images/distributed_service_arch.png)
 
-The Router topology decouples callers from workers. The **Router** is a pure message forwarder; **Workers** register their callbacks with it; **Callers** invoke those callbacks through it.
+The Router topology decouples clients from services. The **Router** only forwards messages; **Services** connect to it and offer their methods; **Clients** call those methods through it.
 
 ---
 
 ## 1. Start the Router
 
-The Router has no callbacks of its own — it only forwards messages.
+The Router offers no methods of its own.
 
 ```python
 from daffi import Router, TCPTransport
 
 if __name__ == "__main__":
-    router = Router(transport=TCPTransport("127.0.0.1", 6001))
-    router.start()
+    router = Router()
+    router.start(TCPTransport("127.0.0.1", 6001))
     print("Router running on 127.0.0.1:6001 — press Ctrl+C to stop.")
     router.join()
 ```
 
-### `Router` parameters
+### `Router.start()` options
 
 | Parameter | Type | Description |
 |---|---|---|
-| `transport` | transport or sequence | One `TCPTransport` or `UnixTransport`, or several. Every listener shares this router's membership. `start()` brings all of them up at once or none of them. TLS is set on each `TCPTransport`. |
-| `runtime` | `Runtime` | `THREADS` or `EVENTED` for this process. Omit for `threads`. One process, one choice. |
-| `auth_token` | `str` | Shared secret. Every peer must send the same token in its handshake. A peer without it is disconnected before it can call anything. Omit to accept any peer. |
+| `transport` | transport or sequence | Where to listen: one `TCPTransport` or `UnixTransport`, or several. With several, all of them come up or none does. |
+| `auth_token` | `str` | Shared secret. Every service and client must send the same token; a peer without it is disconnected before it can call anything. Needs TLS on TCP. Omit to accept any peer. |
+| `runtime` | `Runtime` | `THREADS` or `EVENTED` for this process. Default: `THREADS`. See [Native runtime](runtime.md). |
 
-Requests are only accepted from peers that have completed the handshake, under the name they registered. A request that names another peer as its sender is answered with `UnknownSender`. A reply is only accepted from the peer the request was routed to.
 
-To listen on TCP and Unix together (remote peers + co-located processes), pass a list of transports — see [Transports](transports.md).
+To listen on TCP and a Unix socket together, pass a list of transports, see [Transports](transports.md).
 
 ---
 
-## 2. Connect Workers
+## 2. Connect services
 
-Workers are **Clients** that expose `@callback` functions. Start as many instances as you need — the Router load-balances across them.
+`connect_to_router()` offers a service through the Router:
 
 ```python
-from daffi import Client, callback, TCPTransport
+from daffi import Service, TCPTransport
 
-@callback
-def multiply(a: int, b: int) -> int:
-    return a * b
+class CalcService(Service):
+    service_name = "calc"
+
+    def multiply(self, a: int, b: int) -> int:
+        return a * b
 
 if __name__ == "__main__":
-    worker = Client(app_name="calc-worker", transport=TCPTransport("127.0.0.1", 6001))
-    worker.connect()
-    print("Worker connected — press Ctrl+C to stop.")
-    worker.join()
+    service = CalcService()
+    service.connect_to_router(TCPTransport("127.0.0.1", 6001))
+    print("Service connected — press Ctrl+C to stop.")
+    service.join()
 ```
 
-!!! tip
-    Run two instances of this script in separate terminals. `rpc()` will round-robin between them; `cast()` will call both.
+It takes the same options as [`start()`](service.md#start-options): `workers`, `serdes`, `auth_token` (the token of the Router) and `runtime`.
 
-Each worker `Client` accepts the same `workers` parameter as `Service` for in-process callback concurrency. For CPU-bound work, prefer multiple worker processes behind the Router rather than raising `workers` on one process — see [Callbacks and concurrency](callbacks.md).
+If the Router goes away, `join()` tries to reconnect once. It keeps blocking if that works and raises `Disconnected` if it does not.
+
+### Several copies of a service
+
+Run the same program several times to get several **copies** of the service. Nothing needs to be configured: copies have the same service name, and Daffi gives each a generated id.
+
+- `rpc()` calls one copy; the copies take turns (round-robin).
+- `broadcast()` calls every copy.
+
+### Several services in one process
+
+Services of one process share one connection to the Router. Each keeps its own name and its own workers. A `ServiceGroup` runs them together:
+
+```python
+from daffi import Service, ServiceGroup, TCPTransport
+
+class UserService(Service):
+    service_name = "users"
+
+    def get_user(self, user_id: int) -> str:
+        return f"user-{user_id}"
+
+health = Service("health")
+
+@health.callback
+def ping() -> str:
+    return "pong"
+
+group = ServiceGroup(UserService(), health)
+group.connect_to_router(TCPTransport("127.0.0.1", 6001))
+group.join()
+```
+
+See [Several services in one process](service.md#several-services-in-one-process) for the details.
+
+---
+
+## 3. Connect a client
+
+```python
+from daffi import Client, TCPTransport
+
+if __name__ == "__main__":
+    client = Client()
+    conn = client.connect(TCPTransport("127.0.0.1", 6001))
+
+    # One copy of "calc" handles the call.
+    result = conn.rpc("calc", timeout=5).multiply(6, 7)
+    print(f"multiply(6, 7) = {result}")  # → 42
+
+    client.stop()
+```
+
+---
+
+## Processes that serve and call
+
+A service makes no calls and a client serves none. A process that has to do both runs one of each:
+
+```python
+from daffi import Client, Service, TCPTransport
+
+ROUTER = TCPTransport("127.0.0.1", 6003)
+
+monitor = Service("monitor")
+
+@monitor.callback
+def status() -> str:
+    return "node-a is alive"
+
+monitor.connect_to_router(ROUTER)
+
+client = Client()
+conn = client.connect(ROUTER)
+conn.wait_for_services("greeter")
+
+print(conn.rpc("greeter", timeout=5).greet("node-a"))
+```
+
+---
+
+## Broadcast
+
+`broadcast()` calls every running copy of one service and collects the results. In this example each copy answers with its process id, so you can see that all of them were called.
+
+1. Start a Router.
+
+`router.py`:
+
+```python
+from daffi import Router, TCPTransport
+
+if __name__ == "__main__":
+    router = Router()
+    router.start(TCPTransport("127.0.0.1", 6001))
+    print("Router running on 127.0.0.1:6001 — press Ctrl+C to stop.")
+    router.join()
+```
+
+2. Create the service.
+
+`service.py`:
 
 ```python
 import os
-from daffi import Client, TCPTransport
 
-# Start N instances — one per core. The Router load-balances across them.
-worker = Client(
-    app_name=f"cpu-worker-{os.getpid()}",
-    workers=1,
-    transport=TCPTransport("127.0.0.1", 6001),
-)
-worker.connect()
-worker.join()
+from daffi import Service, TCPTransport
+
+class WorkerService(Service):
+    service_name = "worker"
+
+    def get_pid(self) -> int:
+        return os.getpid()
+
+if __name__ == "__main__":
+    service = WorkerService()
+    service.connect_to_router(TCPTransport("127.0.0.1", 6001))
+    print(f"Copy with pid {os.getpid()} connected — press Ctrl+C to stop.")
+    service.join()
 ```
 
----
+3. Create a client.
 
-## 3. Connect a Caller
-
-Callers are also **Clients** — they just don't expose any `@callback` functions.
+`client.py`:
 
 ```python
 from daffi import Client, TCPTransport
 
 if __name__ == "__main__":
-    caller = Client(app_name="calc-caller", transport=TCPTransport("127.0.0.1", 6001))
-    conn = caller.connect()
+    client = Client()
+    conn = client.connect(TCPTransport("127.0.0.1", 6001))
 
-    # Round-robin — any available worker handles this call.
-    result = conn.rpc(timeout=5).multiply(6, 7)
-    print(f"multiply(6, 7) = {result}")  # → 42
+    results = conn.broadcast("worker", timeout=5).get_pid()
+    for copy_id, result in results.items():
+        if isinstance(result, Exception):
+            print(f"{copy_id} failed: {result}")
+        else:
+            print(f"{copy_id}: pid {result}")
 
-    # Pin to a specific worker by name.
-    result = conn.rpc(timeout=5, receiver="calc-worker").multiply(3, 3)
-
-    caller.stop()
+    client.stop()
 ```
+
+4. Run each command in its own terminal, `service.py` in two of them:
+
+```bash
+python router.py
+python service.py
+python service.py
+python client.py
+```
+
+The client prints one line per copy:
+
+```text
+myhost-0x3f9a01c2: pid 41205
+myhost-0x81c2d4e7: pid 41212
+```
+
+The keys of the result are the generated ids of the copies. Other services are never called, even if they have a method of the same name. If a copy fails, its value is the exception.
+
+To call every copy without waiting for results, use `conn.broadcast_nowait("worker")`.
+
+See [Communication patterns](call-styles.md) for all call styles.
 
 ---
 
-## Bidirectional communication
+## Waiting for services
 
-Because every Client can both expose callbacks and call remote ones, bidirectional communication is natural: two nodes connect to the same Router and call each other.
-
-```python
-# node_a.py
-from daffi import Client, callback, TCPTransport
-
-@callback
-def hello_from_a(msg: str) -> str:
-    return f"A received: {msg}"
-
-node_a = Client(app_name="node-A", transport=TCPTransport("127.0.0.1", 6003))
-conn = node_a.connect()
-
-reply = conn.rpc(timeout=5, receiver="node-B").hello_from_b("hi from A")
-print(reply)
-```
+A client often starts before all services are online. `wait_for_services()` blocks until each named service is offered by at least one process, so the start order does not matter:
 
 ```python
-# node_b.py
-from daffi import Client, callback, TCPTransport
-
-@callback
-def hello_from_b(msg: str) -> str:
-    return f"B received: {msg}"
-
-node_b = Client(app_name="node-B", transport=TCPTransport("127.0.0.1", 6003))
-conn = node_b.connect()
-node_b.join()
-```
-
----
-
-## cast() via Router
-
-`cast()` fans out to every worker that exposes the requested function and collects all results.
-
-```python
-conn = caller.connect()
-
-results = conn.cast(timeout=5).process("task-A")
-# → {"worker-1": result, "worker-2": result, ...}
-
-results = conn.cast(timeout=5, receiver=["worker-1"]).process("task-B")
-
-conn.cast_nowait().process("task-C")
-```
-
-See [Communication patterns](call-styles.md) for the full comparison of call styles.
-
----
-
-## Waiting for members
-
-In a multi-worker environment the caller often starts before all workers are online. Use `conn.wait_for_members()` to block until the required peers appear:
-
-```python
-from daffi import Client, TCPTransport
-
-caller = Client(app_name="calc-caller", transport=TCPTransport("127.0.0.1", 6001))
-conn = caller.connect()
-
-# Block until both workers have registered — start order doesn't matter.
-conn.wait_for_members("worker-1", "worker-2")
-
-results = conn.cast(timeout=10).process("task")
-caller.stop()
-```
-
-An optional `timeout` raises `TimeoutError` if the deadline is exceeded:
-
-```python
-conn.wait_for_members("slow-worker", timeout=30)
+conn.wait_for_services("users", "orders", timeout=30)
 ```
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `*members` | `str` | — | One or more peer names to wait for. |
-| `timeout` | `float \| None` | `None` | Max seconds to wait. `None` waits forever. |
+| `*services` | `str` | — | One or more service names. |
+| `timeout` | `float \| None` | `None` | Seconds to wait before `TimeoutError` is raised. `None` waits forever. |
 
 ---
-
-## Examples
-
-| Example | Location |
-|---|---|
-| Basic rpc via router | `examples/router/01_rpc/` |
-| cast / cast_nowait via router | `examples/router/02_cast/` |
-| Bidirectional communication | `examples/router/03_bidirectional/` |
-| Serialization formats | `examples/router/04_serde_pickle/` … `07_serde_msgpack/` |
-| Events via router | `examples/router/08_events/` |
-| Waiting for members | `examples/router/09_wait_for_members/` |
-| TCP and Unix on one Router | `examples/router/10_multitransport/` |

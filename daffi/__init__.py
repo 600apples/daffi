@@ -1,53 +1,55 @@
 """
-daffi — a lightweight inter-process RPC framework with a high-performance native core.
+Daffi is a lightweight, high-performance inter-process communication framework
+powered by a compiled native core. Connect Python applications, distribute
+workloads, and exchange data with exceptional speed and minimal overhead.
 
 Public API
 ----------
-Router
-    Start a message-routing server that dispatches calls between services/clients.
 Service
-    Start a server that exposes ``@callback``-decorated functions to callers.
+    Offers methods to remote callers.  Inherit from it, or give it functions.
+    Runs stand-alone (``start()``) or on a Router (``connect_to_router()``).
+ServiceGroup
+    Run several services together, either way.
+Router
+    Start a message-routing server that passes the calls of clients on to the
+    services connected to it.
 Client
-    Connect to a Router or Service and call remote functions via ``.rpc()``,
-    ``.cast()``, or stream a generator via ``.stream()``.
+    Connects to a Router or a stand-alone Service and calls methods:
+    ``client.connect(transport).rpc("users").get_user(1)``.  It offers nothing
+    itself.
 SerdeFormat
     Serialisation format selector: ``OPAQUE``, ``JSON``, ``PICKLE``, ``MSGPACK``.
-    Default for ``rpc()`` / ``cast()`` is ``MSGPACK``.
+    Set it for a whole client (``Client(serde=...)``) or for one call.
 TCPTransport
     A TCP address.  Pass one, or a list of transports, to Router or Service.
 UnixTransport
     A Unix-domain socket address.
 Runtime
     Process-wide native runtime: ``THREADS`` or ``EVENTED``.
-callback
-    Decorator that registers a function or class as a remote executor.
 local
-    Decorator that marks a method as *local-only* (skipped by ``@callback``).
-alias
-    Decorator that assigns a custom RPC name to a callback.
+    Decorator for a public method that a Service must not offer.
 """
 
 from daffi.app import (
     Router,
-    Service,
     Client,
     Runtime,
 )
+from daffi._service import Service, ServiceGroup
 from daffi.transports import TCPTransport, UnixTransport
 from daffi._serialization import SerdeFormat
-from daffi.registry import callback, local, alias
+from daffi.registry import local
 from daffi.__about__ import __version__
 
 __all__ = [
     "Router",
     "Service",
+    "ServiceGroup",
     "Client",
     "TCPTransport",
     "UnixTransport",
     "Runtime",
     "SerdeFormat",
-    "callback",
     "local",
-    "alias",
     "__version__",
 ]

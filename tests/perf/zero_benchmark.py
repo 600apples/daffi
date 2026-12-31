@@ -46,6 +46,7 @@ N = int(os.environ.get("BENCH_N", "100000"))
 WARMUP = 20
 TIMEOUT = 30
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 
 
 def _ensure_zero() -> str:
@@ -90,7 +91,9 @@ def _wait_for_port(port: int, timeout: float = 15.0) -> None:
                 return
         except OSError:
             time.sleep(0.05)
-    raise TimeoutError(f"Server on {HOST}:{port} did not become ready within {timeout}s")
+    raise TimeoutError(
+        f"Server on {HOST}:{port} did not become ready within {timeout}s"
+    )
 
 
 def _silence() -> None:
@@ -198,19 +201,15 @@ def bench_zero(data: dict, zero_root: str) -> list[float]:
 
 def _proc_daffi(runtime: str, port: int) -> None:
     _silence_daffi(runtime)
-    from daffi import Service, TCPTransport, callback
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="zero-cmp-svc",
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-        workers=1,
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), workers=1, runtime=runtime)
     svc.join()
 
 
@@ -224,12 +223,10 @@ def bench_daffi_msgpack(data: dict) -> list[float]:
     try:
         _wait_for_port(port)
         time.sleep(0.15)
-        client = Client(
-            app_name="zero-cmp-cli",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
+        client = Client()
+        c = client.connect(TCPTransport(HOST, port), runtime=active_runtime()).rpc(
+            SERVICE, timeout=TIMEOUT, serde=SerdeFormat.MSGPACK
         )
-        c = client.connect().rpc(timeout=TIMEOUT, serde=SerdeFormat.MSGPACK)
         try:
             return _measure("daffi-msgpack", lambda: c.echo(data))
         finally:

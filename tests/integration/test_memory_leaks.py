@@ -19,6 +19,7 @@ Run these short tests::
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import textwrap
@@ -110,7 +111,7 @@ _SUSTAINED = textwrap.dedent("""
     try:
         wait_for_port(port)
         time.sleep(0.3)
-        clients, conns = _connect_clients(port, 24, "res-service")
+        clients, conns = _connect_clients(port, 24)
 
         def step():
             _rpc_burst(conns, calls_per_client=80)
@@ -201,7 +202,9 @@ def test_compare_threads_vs_evented_resources():
 
     # Soft sanity: under many clients, evented must not grow one-thread-per-conn.
     assert e["many_clients"]["load_threads"] < t["many_clients"]["load_threads"]
-    assert e["many_clients"]["load_threads"] < 32  # fixed loop pool, not 48+
+    # One loop per CPU (at most 64) and a few more, however many clients.
+    loops = min(os.cpu_count() or 1, 64)
+    assert e["many_clients"]["load_threads"] < loops + 8
     # Neither model should be absurdly large for this smoke load.
     for model, data in by_model.items():
         assert (

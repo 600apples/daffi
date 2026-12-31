@@ -7,12 +7,14 @@ Each chunk arrives as a separate callback invocation.
 Run first, then run 2_client.py.
 """
 
-from daffi import Service, callback, TCPTransport
+from daffi import Service, TCPTransport
 
 _chunks: list[bytes] = []
 
+service = Service("files")
 
-@callback
+
+@service.callback
 def receive_chunk(data: bytes) -> None:
     _chunks.append(data)
     total = sum(len(c) for c in _chunks)
@@ -22,7 +24,6 @@ def receive_chunk(data: bytes) -> None:
 
 
 if __name__ == "__main__":
-    svc = Service(app_name="stream-service", transport=TCPTransport("0.0.0.0", 5010))
-    svc.start()
+    service.start(TCPTransport("0.0.0.0", 5010))
     print("Service running on 0.0.0.0:5010 — press Ctrl+C to stop.")
-    svc.join()
+    service.join()

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import pickle
 from enum import IntEnum
+from functools import partial
 from typing import Union, Tuple, Dict, Callable
 
 import msgpack
@@ -39,7 +40,7 @@ class SerdeFormat(IntEnum):
 
     MSGPACK = 3
     """All positional and keyword arguments are msgpack-encoded as an
-    ``[args, kwargs]`` array.  Default for ``rpc()`` / ``cast()``.  Language
+    ``[args, kwargs]`` array.  Default for ``rpc()`` / ``broadcast()``.  Language
     agnostic; supports a narrower set of types than PICKLE (no tuples,
     custom classes, or tracebacks)."""
 
@@ -54,8 +55,8 @@ class SerdeFormat(IntEnum):
 
 # Non-member class attributes (not IntEnum values).
 SerdeFormat.DEFAULT = SerdeFormat.MSGPACK  # type: ignore[misc]
-"""Default ``serde=`` for ``rpc()`` / ``cast()`` / ``rpc_nowait()`` /
-``cast_nowait()``."""
+"""Default ``serde=`` for ``rpc()`` / ``broadcast()`` / ``rpc_nowait()`` /
+``broadcast_nowait()``."""
 
 SerdeFormat.ALL = frozenset(  # type: ignore[misc]
     (SerdeFormat.OPAQUE, SerdeFormat.JSON, SerdeFormat.PICKLE, SerdeFormat.MSGPACK)
@@ -66,6 +67,9 @@ SerdeFormat.SAFE = frozenset(  # type: ignore[misc]
     (SerdeFormat.OPAQUE, SerdeFormat.JSON, SerdeFormat.MSGPACK)
 )
 """JSON, MSGPACK, and OPAQUE only.  Pass as ``serdes=`` to refuse PICKLE."""
+
+# A plain int is cheaper to get at than an enum member; every call does.
+_OPAQUE = 0
 
 
 class Serializer:
@@ -180,6 +184,12 @@ class Serializer:
             raise ValueError(f"Unknown serde format: {serde!r}")
 
     @classmethod
+    def serializer(cls, serde: SerdeFormat) -> Callable:
+        """``serialize`` for one format, which is looked up only once."""
+        handler = cls._SERIALIZE.get(serde)
+        return partial(cls.serialize, serde) if handler is None else handler
+
+    @classmethod
     def deserialize(cls, serde: SerdeFormat, data: Union[bytes, str]) -> Tuple:
         """Deserialise *data* using the format chosen by *serde*.
 
@@ -200,7 +210,7 @@ class Serializer:
 
         OPAQUE skips the ``(args,), {}`` envelope and returns *data* as-is.
         """
-        if serde == SerdeFormat.OPAQUE:
+        if serde == _OPAQUE:
             return data
         return cls.deserialize(serde, data)[0][0]
 
@@ -210,7 +220,7 @@ class Serializer:
 
         OPAQUE passes *data* as the sole positional argument (no tuple/dict).
         """
-        if serde == SerdeFormat.OPAQUE:
+        if serde == _OPAQUE:
             return callback(data)
         args, kwargs = cls.deserialize(serde, data)
         return callback(*args, **kwargs)

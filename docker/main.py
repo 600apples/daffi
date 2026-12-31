@@ -14,10 +14,7 @@ if __name__ == "__main__":
             f"'DAFFI_PORT' must be an integer, got {raw_port!r}"
         ) from None
 
-    router = Router(
-        app_name="daffi-controller",
-        transport=TCPTransport("0.0.0.0", port),
-    )
-    router.start()
+    router = Router()
+    router.start(TCPTransport("0.0.0.0", port))
     print(f"Router running on 0.0.0.0:{port} — press Ctrl+C to stop.")
     router.join()

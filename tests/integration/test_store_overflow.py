@@ -25,40 +25,46 @@ import time
 
 import pytest
 
-from .conftest import HOST, TIMEOUT, wait_for_port, silence_subprocess, quiet_kill
+from .conftest import (
+    HOST,
+    TIMEOUT,
+    wait_for_port,
+    wait_for_services,
+    silence_subprocess,
+    quiet_kill,
+)
 
 # ── subprocess entry points ────────────────────────────────────────────────────
 
 
 def _proc_service_overflow(runtime: str, port: int) -> None:
-    """Service with two callbacks:
+    """Service with two methods:
 
     * ``hold_echo`` — waits on a 2-party barrier so that exactly two calls are
       released simultaneously, ensuring both responses arrive close together.
     * ``fast_echo`` — returns immediately; used for no-wait calls.
     """
     silence_subprocess(runtime)
-    from daffi import SerdeFormat, Service, callback, TCPTransport
+    from daffi import SerdeFormat, Service, TCPTransport
 
     _barrier = threading.Barrier(2)
+    svc = Service("overflow")
 
-    @callback
+    @svc.callback
     def hold_echo(payload):
         _barrier.wait()
         return payload
 
-    @callback
+    @svc.callback
     def fast_echo(payload):
         return payload
 
-    svc = Service(
-        app_name="overflow-svc",
+    svc.start(
+        TCPTransport(HOST, port),
         workers=40,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
         serdes=SerdeFormat.ALL,
+        runtime=runtime,
     )
-    svc.start()
     svc.join()
 
 
@@ -77,7 +83,7 @@ def overflow_service(free_port):
     )
     proc.start()
     wait_for_port(free_port)
-    time.sleep(0.2)
+    wait_for_services(free_port, "overflow")
     yield free_port
     quiet_kill(proc)
 
@@ -101,12 +107,10 @@ class TestStoreOverflow:
         from daffi._rpc_proxy import RpcResult
         from daffi._serialization import Serializer, SerdeFormat
 
-        client = Client(
-            app_name="overflow-cli",
-            transport=TCPTransport(HOST, overflow_service),
-            runtime=active_runtime(),
+        client = Client()
+        conn = client.connect(
+            TCPTransport(HOST, overflow_service), runtime=active_runtime()
         )
-        conn = client.connect()
         conn_num = client._conn_num
 
         try:
@@ -118,7 +122,7 @@ class TestStoreOverflow:
                 flag=MessageFlag.REQUEST,
                 serde=SerdeFormat.PICKLE,
                 receiver="",
-                func_name="hold_echo",
+                func_name="overflow.hold_echo",
                 return_result=True,
                 conn_num=conn_num,
                 is_bytes=ib_a,
@@ -131,7 +135,7 @@ class TestStoreOverflow:
                 flag=MessageFlag.REQUEST,
                 serde=SerdeFormat.PICKLE,
                 receiver="",
-                func_name="hold_echo",
+                func_name="overflow.hold_echo",
                 return_result=True,
                 conn_num=conn_num,
                 is_bytes=ib_b,
@@ -176,7 +180,9 @@ class TestStoreOverflow:
             }, f"Expected both payloads delivered, got: {results}"
 
             # Connection must still be alive.
-            ping = conn.rpc(timeout=TIMEOUT).fast_echo("ping-after-concurrent")
+            ping = conn.rpc("overflow", timeout=TIMEOUT).fast_echo(
+                "ping-after-concurrent"
+            )
             assert ping == "ping-after-concurrent"
 
         finally:
@@ -190,18 +196,18 @@ class TestStoreOverflow:
         """
         from daffi import Client, TCPTransport
 
-        client = Client(
-            app_name="overflow-nowait-cli",
-            transport=TCPTransport(HOST, overflow_service),
-            runtime=active_runtime(),
+        client = Client()
+        conn = client.connect(
+            TCPTransport(HOST, overflow_service), runtime=active_runtime()
         )
-        conn = client.connect()
 
         try:
             for i in range(500):
-                conn.rpc_nowait().fast_echo(i)
+                conn.rpc_nowait("overflow").fast_echo(i)
 
-            result = conn.rpc(timeout=TIMEOUT).fast_echo("after-nowait-flood")
+            result = conn.rpc("overflow", timeout=TIMEOUT).fast_echo(
+                "after-nowait-flood"
+            )
             assert result == "after-nowait-flood"
 
         finally:
@@ -218,13 +224,11 @@ class TestStoreOverflow:
         N_THREADS = 50
         CALLS = 10
 
-        client = Client(
-            app_name="overflow-heavy-cli",
-            transport=TCPTransport(HOST, overflow_service),
-            runtime=active_runtime(),
+        client = Client()
+        conn = client.connect(
+            TCPTransport(HOST, overflow_service), runtime=active_runtime()
         )
-        conn = client.connect()
-        proxy = conn.rpc(timeout=TIMEOUT)
+        proxy = conn.rpc("overflow", timeout=TIMEOUT)
 
         errors: list[Exception] = []
         lock = threading.Lock()

@@ -155,6 +155,7 @@ const ClientEntry = struct {
             return;
         }
         self.client_handler.msg_store.close();
+        self.client_handler.tasks_queue.close();
         self.connection.close();
         switch (self.receiver) {
             .none => {},
@@ -564,6 +565,32 @@ pub fn getMessageForClientWorker(conn_num: usize) !?*Message {
     const entry = try ClientEntry.acquire(conn_num, .any);
     defer entry.release();
     return entry.client_handler.tasks_queue.getMessageFromQueue();
+}
+
+/// See `TasksQueue.openLane`.
+pub fn openTaskLane(conn_num: usize, name: []const u8, max_pending: usize, max_bytes: usize) !u32 {
+    const entry = try ClientEntry.acquire(conn_num, .any);
+    defer entry.release();
+    return entry.client_handler.tasks_queue.openLane(entry.alloc, name, max_pending, max_bytes);
+}
+
+/// See `TasksQueue.take`.  `destroyClient` ends the wait.
+pub fn takeTask(conn_num: usize, lane: u32, mode: store.TasksQueue.TakeMode) store.TasksQueue.Taken {
+    const entry = ClientEntry.acquire(conn_num, .any) catch return .closed;
+    defer entry.release();
+    return entry.client_handler.tasks_queue.take(lane, mode);
+}
+
+pub fn wakeTaskLane(conn_num: usize, lane: u32) void {
+    const entry = ClientEntry.acquire(conn_num, .any) catch return;
+    defer entry.release();
+    entry.client_handler.tasks_queue.wakeLane(lane);
+}
+
+pub fn closeTaskLane(conn_num: usize, lane: u32) void {
+    const entry = ClientEntry.acquire(conn_num, .any) catch return;
+    defer entry.release();
+    entry.client_handler.tasks_queue.closeLane(lane);
 }
 
 pub fn getAvailableMembers(allocator: Allocator, conn_num: usize) ![]const u8 {

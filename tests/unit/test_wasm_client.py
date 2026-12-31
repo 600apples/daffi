@@ -23,7 +23,8 @@ wasmtime = pytest.importorskip("wasmtime")
 WASM = Path(__file__).resolve().parents[2] / "js-client" / "app.wasm"
 FLAG_HANDSHAKE, FLAG_RESPONSE, FLAG_EVENTS = 0, 2, 4
 OPAQUE, JSON = 0, 1
-SERVICE = "svc"
+# A node that offers one method of the service "svc".
+NODE, METHOD = "host-0x1", "svc.echo"
 
 
 def _frame(uuid: int, flag: int, decoder: int, metadata: str, data: bytes) -> bytes:
@@ -112,7 +113,7 @@ class WasmClient:
         uuid = self.call("sendHandshake", self.conn)
         members = {
             "meta": {"type": "router"},
-            "members": [{"name": SERVICE, "methods": ["echo"]}],
+            "members": [{"name": NODE, "methods": [METHOD]}],
         }
         self.receive(
             _frame(
@@ -143,7 +144,7 @@ class WasmClient:
             "sendMessage",
             *self.buffer(payload),
             *self.buffer(receiver),
-            *self.buffer(b"echo"),
+            *self.buffer(METHOD.encode()),
             serde,
             int(return_result),
             self.conn,
@@ -170,7 +171,7 @@ def client():
 def test_binary_payload_is_sent_whole(client):
     payload = b"\x00before\x00\x00after\xff\x00"
     uuid, receiver = client.send(payload)
-    assert receiver == SERVICE
+    assert receiver == NODE
     sent_uuid, _, data = _parse(client.sent[-1])
     assert sent_uuid == uuid
     assert data == payload
@@ -206,7 +207,7 @@ def test_sending_and_receiving_does_not_leak(client):
         client.send(payload, return_result=False)
         client.receive(
             _frame(
-                uuid, FLAG_RESPONSE, OPAQUE, f"{SERVICE}|{client.name}|echo", payload
+                uuid, FLAG_RESPONSE, OPAQUE, f"{NODE}|{client.name}|{METHOD}", payload
             )
         )
     # 1000 rounds of 192 KiB each would be ~3000 pages if anything leaked.
@@ -214,7 +215,7 @@ def test_sending_and_receiving_does_not_leak(client):
     assert client.stored[-1] == (uuid, payload, 0)
     members = client.call("getAvailableMembers", client.conn)
     length = client._read(members, 4096).index(0)
-    assert SERVICE in json.loads(client._read(members, length))["members"][0]["name"]
+    assert NODE in json.loads(client._read(members, length))["members"][0]["name"]
     client.call("free", members, length + 1)
 
 
@@ -238,7 +239,7 @@ def test_failures_return_an_error_instead_of_throwing_and_do_not_leak(client):
     # The client entry was released: the connection still works.
     uuid, _ = client.send(b"ok")
     client.receive(
-        _frame(uuid, FLAG_RESPONSE, OPAQUE, f"{SERVICE}|{client.name}|echo", b"ok")
+        _frame(uuid, FLAG_RESPONSE, OPAQUE, f"{NODE}|{client.name}|{METHOD}", b"ok")
     )
     assert client.stored[-1] == (uuid, b"ok", 0)
 
@@ -247,7 +248,7 @@ def test_members_version_changes_with_membership(client):
     before = client.call("membersVersion")
     members = {
         "meta": {"type": "router"},
-        "members": [{"name": "other", "methods": ["f"]}],
+        "members": [{"name": "other", "methods": ["other.f"]}],
     }
     client.receive(
         _frame(1, FLAG_HANDSHAKE, JSON, "other||", json.dumps(members).encode())
@@ -261,16 +262,16 @@ def test_a_disconnect_of_an_older_registration_is_not_reported(client):
     'disconnected' of its previous connection."""
 
     def event(kind: str, generation: int) -> None:
-        body = json.dumps({"type": kind, "member": SERVICE}).encode()
+        body = json.dumps({"type": kind, "member": NODE}).encode()
         client.receive(
             _frame(generation, FLAG_EVENTS, JSON, f"router|{client.name}|", body)
         )
 
     event("connected", 5)
     event("disconnected", 3)
-    assert client.events == [{"type": "connected", "member": SERVICE}]
+    assert client.events == [{"type": "connected", "member": NODE}]
     uuid, receiver = client.send(b"x")
-    assert receiver == SERVICE
+    assert receiver == NODE
 
     event("disconnected", 5)
-    assert client.events[-1] == {"type": "disconnected", "member": SERVICE}
+    assert client.events[-1] == {"type": "disconnected", "member": NODE}

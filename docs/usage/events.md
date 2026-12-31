@@ -1,97 +1,89 @@
 # Event handlers
 
-Daffi provides event handlers for monitoring changes in network membership.
+Services and clients can be told when a peer joins or leaves. Each handler receives the name of that peer as a string:
 
-Register handlers with `on_member_added` and `on_member_removed` to receive notifications when nodes connect or disconnect. Each handler receives the peer's `app_name` as a string.
+- for a client, its `client_name`
+- for a process that runs services, its generated id, such as `myhost-0x3f9a01c2` (the same id that `broadcast()` uses)
 
-Both `Service` and `Client` support these methods. They can be used as decorators or as plain method calls. Register handlers **before** `start()` / `connect()`.
+A stand-alone service sees the clients that connect to it. Behind a Router, every service and client sees all the others.
+
+Only changes are reported. Peers that were there before are not.
 
 ---
 
-## Registering handlers
+## In a service class
+
+Define `on_client_connect` and `on_client_disconnect`. They are not offered to clients:
 
 ```python
 from daffi import Service, TCPTransport
 
+class ChatService(Service):
+    service_name = "chat"
 
-svc = Service(
-    transport=TCPTransport("127.0.0.1", 5000),
-)
+    def __init__(self) -> None:
+        self._online: set[str] = set()
 
+    def on_client_connect(self, name: str) -> None:
+        self._online.add(name)
+        print(f"connected: {name}")
 
-@svc.on_member_added
-def on_join(member: str) -> None:
-    print(f"connected: {member}")
+    def on_client_disconnect(self, name: str) -> None:
+        self._online.discard(name)
+        print(f"disconnected: {name}")
 
+    def online(self) -> list[str]:
+        return sorted(self._online)
 
-@svc.on_member_removed
-def on_leave(member: str) -> None:
-    print(f"disconnected: {member}")
-
-
-svc.start()
-svc.join()
+service = ChatService()
+service.start(TCPTransport("127.0.0.1", 5009))
+service.join()
 ```
 
-Or register without decorators:
+---
+
+## With decorators
+
+`on_member_added` and `on_member_removed` work on any service and on a client:
 
 ```python
-def on_join(member: str) -> None:
-    print(f"connected: {member}")
+from daffi import Service, TCPTransport
 
-svc.on_member_added(on_join)
+health = Service("health")
+
+@health.callback
+def ping() -> str:
+    return "pong"
+
+@health.on_member_added
+def joined(name: str) -> None:
+    print(f"connected: {name}")
+
+@health.on_member_removed
+def left(name: str) -> None:
+    print(f"disconnected: {name}")
+
+health.start(TCPTransport("127.0.0.1", 5000))
+health.join()
 ```
-
-Multiple handlers can be registered; they run in registration order.
-
----
-
-## Handlers
-
-| Method | Description |
-|---|---|
-| `on_member_added` | Called when a node joins the network. Receives `app_name`. |
-| `on_member_removed` | Called when a node leaves the network. Receives `app_name`. |
-
-Event handlers are useful for monitoring network membership, tracking worker availability, and implementing application-level lifecycle logic.
-
-For waiting until specific peers appear before calling them, prefer `conn.wait_for_members(...)` — see [Router and workers](router.md#waiting-for-members).
-
----
-
-## Service-side example
 
 ```python
-from daffi import Service, callback, TCPTransport
+from daffi import Client, TCPTransport
 
-@callback
-def ping(msg: str) -> str:
-    return f"pong: {msg}"
+client = Client(client_name="watcher")
 
-if __name__ == "__main__":
-    connected: set[str] = set()
+@client.on_member_added
+def joined(name: str) -> None:
+    print(f"connected: {name}")
 
-    svc = Service(app_name="event-service", transport=TCPTransport("127.0.0.1", 5009))
-
-    @svc.on_member_added
-    def on_join(member: str) -> None:
-        connected.add(member)
-        print(f"{member!r} connected (total: {len(connected)})")
-
-    @svc.on_member_removed
-    def on_leave(member: str) -> None:
-        connected.discard(member)
-        print(f"{member!r} disconnected (total: {len(connected)})")
-
-    svc.start()
-    svc.join()
+conn = client.connect(TCPTransport("127.0.0.1", 6000))
 ```
+
+Register handlers before `start()`, `connect_to_router()` or `connect()`, so that no event is missed. Several handlers run in the order they were registered.
 
 ---
 
-## Examples
+## Waiting for a service
 
-| Example | Location |
-|---|---|
-| Events (Service) | `examples/service/09_events/` |
-| Events (Router) | `examples/router/08_events/` |
+To wait until a service can be called, use `conn.wait_for_services("users")` instead of events, see [Router and services](router.md#waiting-for-services).
+

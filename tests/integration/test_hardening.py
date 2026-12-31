@@ -25,10 +25,11 @@ import pytest
 
 from .conftest import (
     HOST,
+    SERVICE,
     quiet_kill,
     silence_subprocess,
-    wait_for_members,
     wait_for_port,
+    wait_for_services,
     proc_router,
     proc_service,
 )
@@ -132,7 +133,7 @@ def service_proc(free_port):
     )
     proc.start()
     wait_for_port(free_port)
-    wait_for_members(free_port, {"integ-service"})
+    wait_for_services(free_port, SERVICE)
     yield proc, free_port
     quiet_kill(proc)
 
@@ -178,15 +179,11 @@ def test_service_still_serves_after_all_malformed_input(service_proc):
         _poke(port, payload, linger=0.02)
     assert proc.is_alive()
 
-    client = Client(
-        app_name="after-garbage",
-        transport=TCPTransport(HOST, port),
-        runtime=active_runtime(),
-    )
-    conn = client.connect()
+    client = Client()
+    conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
     try:
-        conn.wait_for_members("integ-service", timeout=10)
-        assert conn.rpc(timeout=10).add(2, 3) == 5
+        conn.wait_for_services(SERVICE, timeout=10)
+        assert conn.rpc(SERVICE, timeout=10).add(2, 3) == 5
     finally:
         client.stop()
 
@@ -199,15 +196,11 @@ def test_silent_peer_does_not_block_accept(service_proc):
     silent = [socket.create_connection((HOST, port)) for _ in range(5)]
     try:
         t0 = time.monotonic()
-        client = Client(
-            app_name="behind-silent",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
         try:
-            conn.wait_for_members("integ-service", timeout=10)
-            assert conn.rpc(timeout=10).add(1, 1) == 2
+            conn.wait_for_services(SERVICE, timeout=10)
+            assert conn.rpc(SERVICE, timeout=10).add(1, 1) == 2
         finally:
             client.stop()
         assert time.monotonic() - t0 < 10
@@ -244,13 +237,9 @@ def test_disconnected_clients_do_not_leak_sockets(service_proc):
     baseline = _open_fd_count(proc.pid)
 
     for i in range(15):
-        client = Client(
-            app_name=f"leak-probe-{i}",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
-        conn.wait_for_members("integ-service", timeout=10)
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+        conn.wait_for_services(SERVICE, timeout=10)
         client.stop()
 
     # Raw connections that just hang up must be released too.
@@ -278,21 +267,15 @@ def _stop_restart_target(runtime: str, port: int, q) -> None:
     silence_subprocess(runtime)
     import threading
 
-    from daffi import Router, Service, callback, TCPTransport
+    from daffi import Router, Service, TCPTransport
 
-    @callback
     def ping():
         return "pong"
 
     try:
         for _ in range(2):  # second round proves the port was released
-            svc = Service(
-                app_name="stop-svc",
-                workers=2,
-                transport=TCPTransport(HOST, port),
-                runtime=runtime,
-            )
-            svc.start()
+            svc = Service("stop-svc", callbacks=[ping])
+            svc.start(TCPTransport(HOST, port), workers=2, runtime=runtime)
             done = threading.Event()
 
             def _stop():
@@ -306,12 +289,8 @@ def _stop_restart_target(runtime: str, port: int, q) -> None:
                 return
 
         for _ in range(2):
-            r = Router(
-                app_name="stop-router",
-                transport=TCPTransport(HOST, port),
-                runtime=runtime,
-            )
-            r.start()
+            r = Router()
+            r.start(TCPTransport(HOST, port), runtime=runtime)
             done = threading.Event()
 
             def _stop_r():
@@ -355,14 +334,10 @@ def test_server_stop_with_connected_client(free_port):
     proc.start()
     try:
         wait_for_port(free_port)
-        wait_for_members(free_port, {"integ-service"})
-        client = Client(
-            app_name="stop-victim",
-            transport=TCPTransport(HOST, free_port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
-        conn.wait_for_members("integ-service", timeout=10)
+        wait_for_services(free_port, SERVICE)
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, free_port), runtime=active_runtime())
+        conn.wait_for_services(SERVICE, timeout=10)
         proc.terminate()  # SIGTERM -> native handler / atexit stop
         proc.join(10)
         assert not proc.is_alive(), "server did not shut down on SIGTERM"

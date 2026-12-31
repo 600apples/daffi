@@ -10,6 +10,7 @@ __all__ = [
     "TransmissionFailure",
     "RemoteCallError",
     "SerdeNotAllowed",
+    "ServiceOverloaded",
     "CallTimeout",
 ]
 
@@ -49,7 +50,7 @@ class Disconnected(DaffiError):
 class Evicted(DaffiError):
     """Raised on a Client or Service-connected client when its slot in the
     router/service is taken over by a new connection with the same
-    ``app_name`` (last-connection-wins semantics).
+    ``client_name`` (last-connection-wins semantics).
 
     This is distinct from :class:`Disconnected` raised on a plain
     server-side disconnect so application code can handle the two cases
@@ -62,6 +63,11 @@ class TransmissionFailure(DaffiError):
 
     Common causes: no receiver found for the requested method, handshake
     timeout, or an expected receiver disconnected mid-call."""
+
+
+class ServiceOverloaded(DaffiError):
+    """What a service answers when too many calls wait for its workers.  The
+    caller gets a :class:`RemoteCallError` of this name."""
 
 
 class RemoteCallError(DaffiError):
@@ -85,15 +91,15 @@ class CallTimeout(DaffiError, TimeoutError):
 
     Attributes:
         call:      Human-readable description of the call
-                   (function name, optional pinned receiver, uuid).
+                   (function name, uuid).
         timeout:   The timeout limit that was exceeded, in seconds.
         elapsed:   Seconds that elapsed from sending to giving up.
-        receivers: The intended receiver set, or ``None`` for broadcast.
+        receivers: The nodes the call was sent to, or ``None`` if unknown.
 
     Example::
 
         try:
-            result = conn.rpc(timeout=5).heavy_computation(data)
+            result = conn.rpc("calc", timeout=5).heavy_computation(data)
         except CallTimeout as e:
             print(f"gave up after {e.elapsed:.1f}s waiting for {e.call}")
     """
@@ -110,7 +116,7 @@ class CallTimeout(DaffiError, TimeoutError):
         self.timeout = timeout
         self.elapsed = elapsed
         self.receivers = receivers
-        recv_str = repr(receivers) if receivers else "any (broadcast)"
+        recv_str = repr(receivers) if receivers else "unknown"
         super().__init__(
             f"RPC call timed out after {timeout}s.\n\n"
             f"  Call:      {call}\n"

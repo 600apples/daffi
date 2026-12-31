@@ -4,20 +4,18 @@ Daffi supports two primary communication topologies: direct communication betwee
 
 ## Core components
 
-| Component | Description |
-|---|---|
-| `Service` | Listens for incoming connections and exposes remotely callable `@callback` functions. |
-| `Router` | Forwards messages between connected nodes. It does not execute callbacks itself. |
-| `Client` | Connects to a Service or Router. It can issue remote calls, expose callbacks, or do both. |
+| Component | Description                                                                              |
+|-----------|------------------------------------------------------------------------------------------|
+| `Service` | Offers methods under a service name, stand-alone or through a Router. It makes no calls. |
+| `Router`  | Forwards the calls of clients to services. It runs no methods itself.                    |
+| `Client`  | Connects to a Service or a Router and makes calls.                                       |
 
-Both `Service` and `Client` can expose `@callback` functions. The topology determines how those callbacks are reached.
+The roles are the same in both topologies. Only the way a service is reached differs:
 
-| Topology | Who exposes `@callback` | Who calls |
+| Topology | The service | Clients connect to |
 |---|---|---|
-| **Client → Service** | The `Service` | Clients (typically pure callers) |
-| **Client → Router → Worker** | Any `Client` (workers, callers, or both) | Any other connected `Client` |
-
-In the Router topology a "worker" is simply a `Client` that has registered `@callback` functions — there is no separate worker class.
+| **Client → Service** | listens itself: `service.start(transport)` | the service |
+| **Client → Router → Service** | connects to the Router: `service.connect_to_router(transport)` | the Router |
 
 ---
 
@@ -27,9 +25,10 @@ In a direct connection, a Client communicates with a Service.
 
 ![Direct communication](images/direct_communication.png)
 
-- The Service exposes callbacks.
-- The Client invokes those callbacks remotely.
-- Multiple Clients can connect to the same Service simultaneously.
+- The Service offers methods.
+- The Client calls those methods remotely.
+- Many Clients can connect to the same Service at once.
+- Several services of one process can share one address.
 
 **When to use:** Simple request/response scenarios where one process owns the logic.
 
@@ -39,19 +38,18 @@ See [Direct topology (Service)](usage/service.md).
 
 ## Distributed communication
 
-A Router enables multiple Clients to participate in a shared communication network.
+A Router connects any number of Clients with any number of Services.
 
-![Distributed communication](images/distributed_worker_arch.png)
+![Distributed communication](images/distributed_service_arch.png)
 
-- Workers expose callbacks through their Client connections.
-- Callers invoke remote functions through the Router.
-- The Router forwards calls to matching workers.
-- Multiple workers can provide the same callback.
-- `rpc()` load-balances across matching workers (round-robin).
-- `cast()` fans out to all matching workers.
+- Services connect to the Router and offer their methods through it.
+- Clients call those methods through the Router.
+- Several processes can run a copy of the same service.
+- `rpc()` calls one copy; the copies take turns (round-robin).
+- `broadcast()` calls every copy.
 
-A single Client can both expose callbacks and call remote ones over the same Router connection.
+A process that has to do both runs a `Service` and a `Client`.
 
-**When to use:** Worker pools, fan-out broadcasting, bidirectional peer communication, scalable deployments.
+**When to use:** Pools of equal services, broadcasting, processes that call each other, scalable deployments.
 
-See [Router and workers](usage/router.md).
+See [Router and services](usage/router.md).

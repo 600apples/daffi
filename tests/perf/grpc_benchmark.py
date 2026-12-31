@@ -20,8 +20,8 @@ daffi
     * OPAQUE ships those same bytes unchanged.  This is the matching echo.
     * MSGPACK round-trips the parsed object (four structured serde passes).
       It is a different amount of work and is reported separately.
-    * ``workers=1`` runs the callback on the poller.  A larger pool was slower
-      for this echo.  Overlapping calls use one proxy from several threads.
+    * ``workers=1`` runs the calls one after another on the one thread of the
+      service.  Overlapping calls use one proxy from several threads.
 
 Both: loopback TCP, no TLS, server in its own process, warmup outside the
 timer, wall time for N calls.
@@ -63,8 +63,9 @@ _SERVICE = "daffi.perf.Echo"
 N = int(os.environ.get("BENCH_N", "100000"))
 WARMUP = 50
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 # Depths past one-in-flight.  Sync grpcio does not get faster by adding
-# threads; aio does, up to a point.  daffi's echo is fastest at workers=1.
+# threads; aio does, up to a point.
 INFLIGHT = (8, 16, 32)
 
 _LATENCY_OPTIONS = (
@@ -77,9 +78,11 @@ _LATENCY_OPTIONS = (
     ("grpc.dns_enable_txt_queries", 0),
 )
 _THROUGHPUT_OPTIONS = tuple(
-    ("grpc.optimization_target", "throughput")
-    if key == "grpc.optimization_target"
-    else (key, value)
+    (
+        ("grpc.optimization_target", "throughput")
+        if key == "grpc.optimization_target"
+        else (key, value)
+    )
     for key, value in _LATENCY_OPTIONS
 )
 
@@ -311,7 +314,9 @@ def bench_grpc_aio(wire: bytes) -> list[tuple[int, float]]:
                     raise SystemExit("gRPC aio echo returned different bytes")
             rates: list[tuple[int, float]] = []
             for conc in INFLIGHT:
-                print(f"  [grpc aio] measuring {N} calls, {conc} in flight…", flush=True)
+                print(
+                    f"  [grpc aio] measuring {N} calls, {conc} in flight…", flush=True
+                )
                 elapsed = await _aio_window(rpc, wire, N, conc)
                 rates.append((conc, _report(f"gRPC aio x{conc}", elapsed, N)))
             return rates
@@ -329,22 +334,18 @@ def bench_grpc_aio(wire: bytes) -> list[tuple[int, float]]:
 
 def _serve_daffi(port: int, runtime: str) -> None:
     import tests.conftest as runtime_state
-    from daffi import Service, TCPTransport, callback, dfcore
+    from daffi import Service, TCPTransport, dfcore
 
     runtime_state.SELECTED_RUNTIME = runtime
     dfcore.setRuntime(runtime)
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="grpc-cmp-svc",
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-        workers=1,
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), workers=1, runtime=runtime)
     svc.join()
 
 
@@ -355,12 +356,12 @@ def _proc_daffi(port: int, runtime: str) -> None:
 def _daffi_client(port: int, runtime: str, serde):
     from daffi import Client, TCPTransport
 
-    client = Client(
-        app_name="grpc-cmp-cli",
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
+    client = Client()
+    echo = (
+        client.connect(TCPTransport(HOST, port), runtime=runtime)
+        .rpc(SERVICE, timeout=30, serde=serde)
+        .echo
     )
-    echo = client.connect().rpc(timeout=30, serde=serde).echo
     return client, echo
 
 
@@ -395,9 +396,7 @@ def bench_daffi_msgpack(payload: object, runtime: str) -> float:
                 if echo(payload) != payload:
                     raise SystemExit("daffi MSGPACK echo changed the object")
             print(f"  [daffi msgpack] measuring {N} calls…", flush=True)
-            return _report(
-                "daffi MSGPACK", _elapsed(lambda: echo(payload), N), N
-            )
+            return _report("daffi MSGPACK", _elapsed(lambda: echo(payload), N), N)
         finally:
             client.stop()
     finally:
@@ -460,7 +459,9 @@ def main() -> None:
     )
     print(f"host: {HOST}   warmup: {WARMUP}   daffi runtime: {runtime}")
     print("payload: the same JSON bytes.  OPAQUE and gRPC raw do not parse them.")
-    print("gRPC: minimal_stack, retries off, no per-call deadline, registered method.\n")
+    print(
+        "gRPC: minimal_stack, retries off, no per-call deadline, registered method.\n"
+    )
 
     print("── Sequential, 1 in flight ──────────────────────────────")
     proto = bench_grpc_proto(wire)

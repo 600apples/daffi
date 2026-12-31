@@ -84,6 +84,7 @@ fn resetAfterFork() callconv(.c) void {
     selected = .threads;
     @import("Client.zig").resetRegistryAfterFork();
     @import("Server.zig").resetSlotsAfterFork();
+    @import("serde/recv_freelist.zig").resetLargeCacheAfterFork();
     const connection = @import("network/connection.zig");
     connection.Connection(.ClientConnectionType).resetDrainsAfterFork();
     connection.Connection(.ServerConnectionType).resetDrainsAfterFork();

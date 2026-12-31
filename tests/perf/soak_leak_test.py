@@ -6,9 +6,9 @@ window reports, baseline Δ, and a growth-rate verdict at the end.
 
 Topology
 --------
-    N callers  →  Router  →  1 Worker
+    N callers  →  Router  →  1 Service
 
-Both the Router and the Worker (and the loader) are sampled for the whole run.
+Both the Router and the Service (and the loader) are sampled for the whole run.
 Choose the native runtime with ``--model`` (or run ``both``).
 When both models run, which one goes first is chosen at random.
 
@@ -47,6 +47,7 @@ if str(ROOT) not in sys.path:
 from tests._resource_sampler import ProcessResourceSampler  # noqa: E402
 
 HOST = "127.0.0.1"
+SERVICE = "soak"  # what clients call: conn.rpc(SERVICE)
 PAYLOAD = {"order": 42, "items": [{"sku": f"i-{i}", "qty": i} for i in range(20)]}
 MODELS = ("threads", "evented")
 
@@ -90,33 +91,29 @@ def _proc_router(runtime: str, port: int) -> None:
     _silence(runtime)
     from daffi import Router, TCPTransport
 
-    r = Router(
-        app_name="soak-router", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    r.start()
+    r = Router()
+    r.start(TCPTransport(HOST, port), runtime=runtime)
     r.join()
 
 
-def _proc_worker(runtime: str, port: int, workers: int) -> None:
+def _proc_routed_service(runtime: str, port: int, workers: int) -> None:
     _silence(runtime)
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    client = Client(
-        app_name="soak-worker",
-        workers=workers,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
+    service.connect_to_router(
+        TCPTransport(HOST, port), workers=workers, runtime=runtime
     )
-    client.connect()
     try:
         while True:
             time.sleep(1)
     finally:
-        client.stop()
+        service.stop()
 
 
 def _proc_loader(
@@ -134,13 +131,9 @@ def _proc_loader(
     connected = []
     for i in range(n_clients):
         try:
-            client = Client(
-                app_name=f"soak-c{i:04d}",
-                transport=TCPTransport(HOST, port),
-                runtime=runtime,
-            )
-            conn = client.connect()
-            conn.wait_for_members("soak-worker", timeout=60)
+            client = Client()
+            conn = client.connect(TCPTransport(HOST, port), runtime=runtime)
+            conn.wait_for_services(SERVICE, timeout=60)
             connected.append((client, conn))
         except Exception:
             pass
@@ -150,7 +143,7 @@ def _proc_loader(
         return
 
     # Warmup
-    rpc0 = connected[0][1].rpc(timeout=60)
+    rpc0 = connected[0][1].rpc(SERVICE, timeout=60)
     for _ in range(50):
         try:
             rpc0.echo(PAYLOAD)
@@ -163,7 +156,7 @@ def _proc_loader(
     stop = threading.Event()
 
     def run(client, conn):
-        rpc = conn.rpc(timeout=60)
+        rpc = conn.rpc(SERVICE, timeout=60)
         lc = le = 0
         while not stop.is_set():
             try:
@@ -227,7 +220,7 @@ def run_soak(
     duration_s = hours * 3600.0
     print(f"\n{'=' * 72}")
     print(f"  SOAK  model={model}  duration={hours:g} h ({duration_s:.0f} s)")
-    print(f"  load: {clients} callers → Router → Worker(workers={workers})")
+    print(f"  load: {clients} callers → Router → Service(workers={workers})")
     print(f"  sample every {sample_interval:.0f}s   live every {live_interval:.0f}s")
     print(f"  call delay {call_delay_s*1000:.1f} ms/call/client")
     print(f"  leak threshold: {leak_mb_per_min:g} MB/min")
@@ -244,7 +237,9 @@ def run_soak(
         ),
         daemon=True,
     )
-    worker = ctx.Process(target=_proc_worker, args=(model, port, workers), daemon=True)
+    service = ctx.Process(
+        target=_proc_routed_service, args=(model, port, workers), daemon=True
+    )
     q: mp.Queue = ctx.Queue()
     loader = ctx.Process(
         target=_proc_loader,
@@ -263,20 +258,20 @@ def run_soak(
                 flush=True,
             )
             return 2
-        worker.start()
+        service.start()
         time.sleep(1.0)
         loader.start()
         # Let callers connect before sampling.
         time.sleep(min(15.0, max(5.0, clients * 0.05)))
 
-        if not router.is_alive() or not worker.is_alive() or not loader.is_alive():
+        if not router.is_alive() or not service.is_alive() or not loader.is_alive():
             print("  [!] a subprocess died during startup — aborting", flush=True)
             return 2
 
         sampler = ProcessResourceSampler(
             targets={
                 "router": router.pid,
-                "worker": worker.pid,
+                "service": service.pid,
                 "loader": loader.pid,
             },
             interval_sec=sample_interval,
@@ -290,8 +285,8 @@ def run_soak(
             if time.monotonic() - t0 > duration_s + 120:
                 print("  [!] loader overrun — stopping", flush=True)
                 break
-            if not router.is_alive() or not worker.is_alive():
-                print("  [!] router/worker exited early — stopping", flush=True)
+            if not router.is_alive() or not service.is_alive():
+                print("  [!] router/service exited early — stopping", flush=True)
                 break
             time.sleep(2.0)
 
@@ -355,7 +350,7 @@ def run_soak(
         return 0
     finally:
         _quiet_kill(loader)
-        _quiet_kill(worker)
+        _quiet_kill(service)
         _quiet_kill(router)
 
 
@@ -377,7 +372,7 @@ def main() -> None:
         "--workers",
         type=int,
         default=8,
-        help="Python worker threads on the worker process (default: 8)",
+        help="worker threads of the service (default: 8)",
     )
     p.add_argument(
         "--sample-interval",

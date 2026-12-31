@@ -5,7 +5,7 @@ Layouts
 -------
 1. Direct     — Client → Server / Service  (one TCP hop)
 2. Via hop    — RPyC Client → Proxy → Worker
-                daffi Client → Router → Worker
+                daffi Client → Router → Service
 
 Payload: ``data.json`` (~2 KB), echoed unchanged.  daffi uses PICKLE (object
 RPC peer to RPyC's brine serialization of the same dict).
@@ -41,6 +41,7 @@ N = 100_000
 WARMUP = 20
 TIMEOUT = 30
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 
 
 def _free_port() -> int:
@@ -213,16 +214,15 @@ def bench_rpyc_via_proxy(data: dict) -> list[float]:
 
 def _proc_daffi_service(runtime: str, port: int) -> None:
     _silence_daffi(runtime)
-    from daffi import Service, TCPTransport, callback
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="rpyc-cmp-svc", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    svc.start()
+    svc.start(TCPTransport(HOST, port), runtime=runtime)
     svc.join()
 
 
@@ -230,32 +230,29 @@ def _proc_daffi_router(runtime: str, port: int) -> None:
     _silence_daffi(runtime)
     from daffi import Router, TCPTransport
 
-    router = Router(
-        app_name="rpyc-cmp-router", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    router.start()
+    router = Router()
+    router.start(TCPTransport(HOST, port), runtime=runtime)
     router.join()
 
 
-def _proc_daffi_worker(runtime: str, port: int) -> None:
+def _proc_daffi_routed_service(runtime: str, port: int) -> None:
     _silence_daffi(runtime)
-    from daffi import Client, TCPTransport, callback
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    client = Client(
-        app_name="rpyc-cmp-worker", transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    client.connect()
+    service.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
     try:
         while True:
             time.sleep(1)
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        client.stop()
+        service.stop()
 
 
 def bench_daffi_direct(data: dict) -> list[float]:
@@ -270,12 +267,10 @@ def bench_daffi_direct(data: dict) -> list[float]:
     try:
         _wait_for_port(port)
         time.sleep(0.15)
-        client = Client(
-            app_name="rpyc-cmp-cli",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
+        client = Client()
+        c = client.connect(TCPTransport(HOST, port), runtime=active_runtime()).rpc(
+            SERVICE, timeout=TIMEOUT
         )
-        c = client.connect().rpc(timeout=TIMEOUT)
         try:
             return _measure("daffi-direct", lambda: c.echo(data))
         finally:
@@ -293,27 +288,24 @@ def bench_daffi_via_router(data: dict) -> list[float]:
     router_proc = mp.Process(
         target=_proc_daffi_router, args=(active_runtime(), port), daemon=True
     )
-    worker_proc = mp.Process(
-        target=_proc_daffi_worker, args=(active_runtime(), port), daemon=True
+    service_proc = mp.Process(
+        target=_proc_daffi_routed_service, args=(active_runtime(), port), daemon=True
     )
     router_proc.start()
     try:
         _wait_for_port(port)
-        worker_proc.start()
-        time.sleep(0.4)
-        client = Client(
-            app_name="rpyc-cmp-router-cli",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        c = client.connect().rpc(timeout=TIMEOUT)
+        service_proc.start()
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
         try:
+            conn.wait_for_services(SERVICE, timeout=30)
+            c = conn.rpc(SERVICE, timeout=TIMEOUT)
             return _measure("daffi-router", lambda: c.echo(data))
         finally:
             client.stop()
     finally:
-        worker_proc.terminate()
-        worker_proc.join(timeout=5)
+        service_proc.terminate()
+        service_proc.join(timeout=5)
         router_proc.terminate()
         router_proc.join(timeout=5)
 

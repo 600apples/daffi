@@ -27,10 +27,11 @@ import pytest
 
 from .conftest import (
     HOST,
+    SERVICE,
     proc_service,
     quiet_kill,
     silence_subprocess,
-    wait_for_members,
+    wait_for_services,
     wait_for_port,
 )
 
@@ -46,48 +47,45 @@ def _proc_target_service(runtime: str, port: int, workers, serdes) -> None:
     async def _main():
         import time as _time
 
-        from daffi import callback, TCPTransport
+        from daffi import SerdeFormat, TCPTransport
         from daffi.aio import AsyncService
 
+        svc = AsyncService(TARGET)
         seen: list = []
 
-        @callback
+        @svc.callback
         async def nap(seconds: float):
             await asyncio.sleep(seconds)
             return seconds
 
-        @callback
+        @svc.callback
         def blocking_nap(seconds: float):
             _time.sleep(seconds)
             return seconds
 
-        @callback
+        @svc.callback
         async def lookup(key):
             return key
 
-        @callback
+        @svc.callback
         async def remember(*args, **kwargs):
             seen.append((args, kwargs))
 
-        @callback
+        @svc.callback
         async def recall():
             return list(seen)
 
-        @callback
+        @svc.callback
         async def add(a: int, b: int) -> int:
             return a + b
 
         kwargs = {} if workers is None else {"workers": workers}
-        from daffi import SerdeFormat
-
-        svc = AsyncService(
-            app_name=TARGET,
+        await svc.start(
+            TCPTransport(HOST, port),
             serdes=SerdeFormat.ALL if serdes is None else serdes,
-            transport=TCPTransport(HOST, port),
             runtime=runtime,
             **kwargs,
         )
-        await svc.start()
         await svc.join()
 
     asyncio.run(_main())
@@ -114,22 +112,20 @@ def _start_target(port: int, workers=None, serdes=None) -> mp.Process:
     )
     proc.start()
     wait_for_port(port, proc=proc)
-    wait_for_members(port, {TARGET})
+    wait_for_services(port, TARGET)
     return proc
 
 
 @asynccontextmanager
-async def _client(port: int, name: str, *members: str):
+async def _client(port: int, name: str, *services: str):
     from daffi import TCPTransport
     from daffi.aio import AsyncClient
 
-    client = AsyncClient(
-        app_name=name, transport=TCPTransport(HOST, port), runtime=active_runtime()
-    )
-    conn = await client.connect()
+    client = AsyncClient(client_name=name)
+    conn = await client.connect(TCPTransport(HOST, port), runtime=active_runtime())
     try:
-        if members:
-            await conn.wait_for_members(*members, timeout=10)
+        if services:
+            await conn.wait_for_services(*services, timeout=10)
         yield client, conn
     finally:
         await client.stop()
@@ -172,7 +168,7 @@ class TestConcurrencyByDefault:
         async with _client(default_target, f"serial-{func}", TARGET) as (_, conn):
             started = time.monotonic()
             results = await asyncio.gather(
-                *(getattr(conn.rpc(timeout=10), func)(0.1) for _ in range(5))
+                *(getattr(conn.rpc(TARGET, timeout=10), func)(0.1) for _ in range(5))
             )
             took = time.monotonic() - started
         assert results == [0.1] * 5
@@ -185,7 +181,10 @@ class TestConcurrencyByDefault:
             async with _client(free_port, f"overlap-{func}", TARGET) as (_, conn):
                 started = time.monotonic()
                 results = await asyncio.gather(
-                    *(getattr(conn.rpc(timeout=10), func)(0.2) for _ in range(10))
+                    *(
+                        getattr(conn.rpc(TARGET, timeout=10), func)(0.2)
+                        for _ in range(10)
+                    )
                 )
                 took = time.monotonic() - started
             assert results == [0.2] * 10
@@ -198,20 +197,22 @@ class TestConcurrencyByDefault:
         try:
             async with _client(free_port, "serial", TARGET) as (_, conn):
                 started = time.monotonic()
-                await asyncio.gather(*(conn.rpc(timeout=10).nap(0.1) for _ in range(5)))
+                await asyncio.gather(
+                    *(conn.rpc(TARGET, timeout=10).nap(0.1) for _ in range(5))
+                )
                 took = time.monotonic() - started
             assert took >= 0.45, f"workers=1 ran calls in parallel ({took:.2f}s)"
         finally:
             quiet_kill(proc)
 
-    async def test_service_answers_while_every_slot_is_busy(self, free_port):
+    async def test_service_answers_while_every_worker_is_busy(self, free_port):
         """Requests beyond ``workers`` wait their turn and are all answered."""
         proc = _start_target(free_port, workers=2)
         try:
-            async with _client(free_port, "over-slots", TARGET) as (_, conn):
+            async with _client(free_port, "over-workers", TARGET) as (_, conn):
                 started = time.monotonic()
                 results = await asyncio.gather(
-                    *(conn.rpc(timeout=10).nap(0.2) for _ in range(6))
+                    *(conn.rpc(TARGET, timeout=10).nap(0.2) for _ in range(6))
                 )
                 took = time.monotonic() - started
             assert results == [0.2] * 6
@@ -233,11 +234,14 @@ async def test_serdes_allow_list_refuses_before_decoding(free_port, tmp_path):
         marker = tmp_path / "unpickled"
         async with _client(free_port, "aio-allow-list", TARGET) as (_, conn):
             with pytest.raises(RemoteCallError, match="PICKLE") as info:
-                await conn.rpc(timeout=10, serde=SerdeFormat.PICKLE).lookup(
+                await conn.rpc(TARGET, timeout=10, serde=SerdeFormat.PICKLE).lookup(
                     _Booby(str(marker))
                 )
             assert type(info.value).__name__ == "SerdeNotAllowed"
-            assert await conn.rpc(timeout=10, serde=SerdeFormat.JSON).add(2, 3) == 5
+            assert (
+                await conn.rpc(TARGET, timeout=10, serde=SerdeFormat.JSON).add(2, 3)
+                == 5
+            )
         assert not marker.exists(), "a refused PICKLE payload was unpickled"
     finally:
         quiet_kill(proc)
@@ -258,19 +262,19 @@ async def test_invalid_utf8_text_does_not_stop_the_service(default_target):
                 flag=MessageFlag.REQUEST,
                 serde=SerdeFormat.OPAQUE,
                 receiver="",
-                func_name="remember",
+                func_name=f"{TARGET}.remember",
                 return_result=False,
                 conn_num=client._conn_num,
                 is_bytes=False,
             )
-        assert await conn.rpc(timeout=10).add(20, 22) == 42
+        assert await conn.rpc(TARGET, timeout=10).add(20, 22) == 42
 
         async def _all_seen():
-            return len(await conn.rpc(timeout=10).recall()) == 3
+            return len(await conn.rpc(TARGET, timeout=10).recall()) == 3
 
         await _wait_until(_all_seen, 10, "the three requests")
         assert (
-            await conn.rpc(timeout=10, serde=SerdeFormat.PICKLE).recall()
+            await conn.rpc(TARGET, timeout=10, serde=SerdeFormat.PICKLE).recall()
             == [((b"\xff\xfe",), {})] * 3
         )
 
@@ -284,17 +288,15 @@ async def test_server_restarted_after_stop_stops_again(free_port, kind):
     import daffi.aio
     from daffi import TCPTransport
 
-    server = getattr(daffi.aio, kind)(
-        app_name=f"aio-restart-{kind.lower()}",
-        transport=TCPTransport(HOST, free_port),
-        runtime=active_runtime(),
-    )
-    await server.start()
+    args = ("aio-restart",) if kind == "AsyncService" else ()
+    server = getattr(daffi.aio, kind)(*args)
+    address = TCPTransport(HOST, free_port)
+    await server.start(address, runtime=active_runtime())
     await server.stop()
     await _wait_until(
         lambda: _port_closed(free_port), 5, "the first stop to close the port"
     )
-    await server.start()
+    await server.start(address, runtime=active_runtime())
     try:
         assert _accepts(free_port)
         joiner = asyncio.ensure_future(server.join())
@@ -319,17 +321,15 @@ async def test_client_reconnected_after_stop_works(free_port):
     proc.start()
     try:
         wait_for_port(free_port, proc=proc)
-        wait_for_members(free_port, {"integ-aio-service"})
-        client = AsyncClient(
-            app_name="aio-reconnect-after-stop",
-            transport=TCPTransport(HOST, free_port),
-            runtime=active_runtime(),
-        )
+        wait_for_services(free_port, SERVICE)
+        client = AsyncClient(client_name="aio-reconnect-after-stop")
         for round_ in range(2):
-            conn = await client.connect()
+            conn = await client.connect(
+                TCPTransport(HOST, free_port), runtime=active_runtime()
+            )
             try:
-                await conn.wait_for_members("integ-aio-service", timeout=10)
-                assert await conn.rpc(timeout=10).add(round_, 1) == round_ + 1
+                await conn.wait_for_services(SERVICE, timeout=10)
+                assert await conn.rpc(SERVICE, timeout=10).add(round_, 1) == round_ + 1
                 joiner = asyncio.ensure_future(client.join())
                 await asyncio.sleep(0.3)
                 assert (
@@ -350,20 +350,26 @@ async def test_rpc_nowait_sends_one_call_with_all_arguments(default_target):
     from daffi import SerdeFormat
 
     async with _client(default_target, "aio-nowait", TARGET) as (_, conn):
-        await conn.rpc_nowait().remember(["a", "b", "c"], tag="x")
-        await conn.rpc_nowait().remember("plain")
-        await conn.rpc_nowait().remember(key=[1, 2])
+        await conn.rpc_nowait(TARGET).remember(["a", "b", "c"], tag="x")
+        await conn.rpc_nowait(TARGET).remember("plain")
+        await conn.rpc_nowait(TARGET).remember(key=[1, 2])
 
         async def _all_seen():
             return (
-                len(await conn.rpc(timeout=10, serde=SerdeFormat.PICKLE).recall()) >= 3
+                len(
+                    await conn.rpc(
+                        TARGET, timeout=10, serde=SerdeFormat.PICKLE
+                    ).recall()
+                )
+                >= 3
             )
 
         await _wait_until(_all_seen, 10, "the calls")
         await asyncio.sleep(0.2)
         # Requests run concurrently, so in any order.
         assert sorted(
-            await conn.rpc(timeout=10, serde=SerdeFormat.PICKLE).recall(), key=repr
+            await conn.rpc(TARGET, timeout=10, serde=SerdeFormat.PICKLE).recall(),
+            key=repr,
         ) == sorted(
             [
                 ((["a", "b", "c"],), {"tag": "x"}),
@@ -375,12 +381,11 @@ async def test_rpc_nowait_sends_one_call_with_all_arguments(default_target):
 
 
 def test_stream_nowait_keeps_the_requested_serde():
-    from types import SimpleNamespace
-
+    from daffi.aio import AsyncClient
     from daffi.aio._rpc_proxy import AsyncClientConnection
     from daffi._serialization import SerdeFormat
 
-    conn = SimpleNamespace(client=SimpleNamespace(logger=None))
+    conn = AsyncClientConnection(AsyncClient())  # never connected
     for serde in (SerdeFormat.JSON, SerdeFormat.PICKLE, SerdeFormat.OPAQUE):
-        assert AsyncClientConnection.stream_nowait(conn, serde=serde).serde == serde
-        assert AsyncClientConnection.stream(conn, serde=serde).serde == serde
+        assert conn.stream_nowait(TARGET, serde=serde).serde == serde
+        assert conn.stream(TARGET, serde=serde).serde == serde

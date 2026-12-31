@@ -9,6 +9,12 @@ pub const getMessageForServerWorker = @import("cffi/server.zig").getMessageForSe
 pub const setServiceMethods         = @import("cffi/server.zig").setServiceMethods;
 pub const setServiceRequestFd       = @import("cffi/server.zig").setServiceRequestFd;
 
+// --- task lanes (server or client) ---
+pub const openTaskLane              = @import("cffi/tasks.zig").openTaskLane;
+pub const takeTask                  = @import("cffi/tasks.zig").takeTask;
+pub const wakeTaskLane              = @import("cffi/tasks.zig").wakeTaskLane;
+pub const closeTaskLane             = @import("cffi/tasks.zig").closeTaskLane;
+
 // --- client functions ---
 pub const setLogLevel               = @import("cffi/client.zig").setLogLevel;
 pub const acquireDescriptors        = @import("cffi/client.zig").acquireDescriptors;

@@ -1,63 +1,53 @@
 """
-Integration test: cast() result grows as workers join dynamically.
+Integration test: broadcast() result grows as copies of a service join.
 
 Layout
 ------
-Router → 1 worker  →  cast() returns dict with 1 key
-       → 2 workers →  cast() returns dict with 2 keys
-       → 3 workers →  cast() returns dict with 3 keys
+Router → 1 copy   →  broadcast() returns dict with 1 key
+       → 2 copies →  broadcast() returns dict with 2 keys
+       → 3 copies →  broadcast() returns dict with 3 keys
 
 The test verifies that:
-  * cast() without an explicit receiver fans out to *all* peers that expose
-    the requested method.
-  * When a new worker joins, the next cast() sees it immediately.
-  * Result keys are exactly the app_names of the connected workers.
+  * broadcast() fans out to *all* running copies of the service.
+  * When a new copy joins, the next broadcast() sees it immediately.
+  * Each copy keeps its result key (a generated node id) when others join.
 """
 
 from __future__ import annotations
 from tests.conftest import active_runtime
 
 import multiprocessing as mp
-import time
 
 import pytest
 
 from .conftest import (
     HOST,
     TIMEOUT,
+    wait_for_copies,
     wait_for_port,
-    wait_for_members,
     silence_subprocess,
     quiet_kill,
     proc_router,
 )
 
-# ── worker subprocess ─────────────────────────────────────────────────────────
+SERVICE = "dynamic"
+
+# ── service subprocess ─────────────────────────────────────────────────────────
 
 
-def _process_worker(runtime: str, port: int, worker_id: int) -> None:
-    """Worker that exposes a single 'process' callback."""
+def _proc_copy(runtime: str, port: int, copy_id: int) -> None:
+    """Copy of the service that exposes a single 'process' callback."""
     silence_subprocess(runtime)
-    import time as _time
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def process(data):
-        return {"result": data, "worker": worker_id}
+        return {"result": data, "copy": copy_id}
 
-    client = Client(
-        app_name=f"dyn-worker-{worker_id}",
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-    )
-    client.connect()
-    try:
-        while True:
-            _time.sleep(1)
-    except (KeyboardInterrupt, SystemExit):
-        pass
-    finally:
-        client.stop()
+    service.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
+    service.join()
 
 
 # ── fixture ───────────────────────────────────────────────────────────────────
@@ -65,7 +55,7 @@ def _process_worker(runtime: str, port: int, worker_id: int) -> None:
 
 @pytest.fixture
 def router_only(free_port):
-    """Start only the Router; workers are spawned inside the test body."""
+    """Start only the Router; services are spawned inside the test body."""
     rproc = mp.Process(
         target=proc_router,
         args=(
@@ -83,9 +73,11 @@ def router_only(free_port):
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 
-def _spawn_worker(port: int, worker_id: int) -> mp.Process:
+def _spawn_copy(port: int, copy_id: int) -> mp.Process:
     p = mp.Process(
-        target=_process_worker, args=(active_runtime(), port, worker_id), daemon=True
+        target=_proc_copy,
+        args=(active_runtime(), port, copy_id),
+        daemon=True,
     )
     p.start()
     return p
@@ -94,93 +86,64 @@ def _spawn_worker(port: int, worker_id: int) -> mp.Process:
 # ── tests ─────────────────────────────────────────────────────────────────────
 
 
-class TestDynamicCast:
-    """cast() fan-out grows as workers join one at a time."""
+class TestDynamicBroadcast:
+    """broadcast() fan-out grows as copies join one at a time."""
 
-    def test_cast_grows_1_to_3_workers(self, router_only):
+    def test_broadcast_grows_1_to_3_copies(self, router_only):
         """
-        Start with 1 worker, verify 1 key.
-        Add a 2nd worker, verify 2 keys.
-        Add a 3rd worker, verify 3 keys.
-        Keys must be exactly the worker app_names.
+        Start with 1 copy, verify 1 key.
+        Add a 2nd copy, verify 2 keys.
+        Add a 3rd copy, verify 3 keys.
+        Each key must belong to exactly one copy, and stay with it.
         """
         from daffi import Client, TCPTransport
 
-        client = Client(
-            app_name="dyn-caller",
-            transport=TCPTransport(HOST, router_only),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
-        workers: list[mp.Process] = []
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, router_only), runtime=active_runtime())
+        copies: list[mp.Process] = []
 
         try:
             payload = {"x": 1}
+            seen: dict[str, int] = {}  # node id -> copy id
 
-            # ── 1 worker ──────────────────────────────────────────────────────
-            workers.append(_spawn_worker(router_only, 1))
-            conn.wait_for_members("dyn-worker-1", timeout=15)
+            for count in (1, 2, 3):
+                copies.append(_spawn_copy(router_only, count))
+                wait_for_copies(router_only, SERVICE, count)
 
-            results = conn.cast(timeout=TIMEOUT).process(payload)
-            assert isinstance(results, dict), "cast must return a dict"
-            assert set(results.keys()) == {
-                "dyn-worker-1"
-            }, f"expected 1 key, got: {set(results.keys())}"
-
-            # ── 2 workers ─────────────────────────────────────────────────────
-            workers.append(_spawn_worker(router_only, 2))
-            conn.wait_for_members("dyn-worker-2", timeout=15)
-
-            results = conn.cast(timeout=TIMEOUT).process(payload)
-            assert set(results.keys()) == {
-                "dyn-worker-1",
-                "dyn-worker-2",
-            }, f"expected 2 keys, got: {set(results.keys())}"
-
-            # ── 3 workers ─────────────────────────────────────────────────────
-            workers.append(_spawn_worker(router_only, 3))
-            conn.wait_for_members("dyn-worker-3", timeout=15)
-
-            results = conn.cast(timeout=TIMEOUT).process(payload)
-            assert set(results.keys()) == {
-                "dyn-worker-1",
-                "dyn-worker-2",
-                "dyn-worker-3",
-            }, f"expected 3 keys, got: {set(results.keys())}"
+                results = conn.broadcast(SERVICE, timeout=TIMEOUT).process(payload)
+                assert isinstance(results, dict), "broadcast must return a dict"
+                assert (
+                    len(results) == count
+                ), f"expected {count} key(s), got: {set(results)}"
+                answered = {name: value["copy"] for name, value in results.items()}
+                assert sorted(answered.values()) == list(range(1, count + 1))
+                assert seen.items() <= answered.items(), "a copy changed its key"
+                seen = answered
 
         finally:
             client.stop()
-            for p in workers:
+            for p in copies:
                 quiet_kill(p)
 
-    def test_cast_result_values_correct(self, router_only):
-        """Every worker's response contains the right worker id in the value."""
+    def test_broadcast_result_values_correct(self, router_only):
+        """Every copy's response contains its own id and the payload."""
         from daffi import Client, TCPTransport
 
-        client = Client(
-            app_name="dyn-caller-vals",
-            transport=TCPTransport(HOST, router_only),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
-        workers: list[mp.Process] = []
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, router_only), runtime=active_runtime())
+        copies: list[mp.Process] = []
 
         try:
-            for wid in (1, 2, 3):
-                workers.append(_spawn_worker(router_only, wid))
-                conn.wait_for_members(f"dyn-worker-{wid}", timeout=15)
+            for copy_id in (1, 2, 3):
+                copies.append(_spawn_copy(router_only, copy_id))
+            wait_for_copies(router_only, SERVICE, 3)
 
-            results = conn.cast(timeout=TIMEOUT).process("hello")
+            results = conn.broadcast(SERVICE, timeout=TIMEOUT).process("hello")
             assert len(results) == 3
-
-            for name, val in results.items():
-                expected_id = int(name.split("-")[-1])
-                assert (
-                    val["worker"] == expected_id
-                ), f"{name}: expected worker={expected_id}, got {val}"
-                assert val["result"] == "hello"
+            assert sorted(val["copy"] for val in results.values()) == [1, 2, 3]
+            assert all(val["result"] == "hello" for val in results.values())
 
         finally:
             client.stop()
-            for p in workers:
+            for p in copies:
                 quiet_kill(p)

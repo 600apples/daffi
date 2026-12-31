@@ -1,22 +1,21 @@
 """
 router/04_serde_pickle — Caller.
 
-Sends Task dataclass objects to the worker using PICKLE serialisation
-and receives TaskResult objects back.  Also demonstrates cast() to
-broadcast to all workers.
+Sends Task dataclass objects to the service using PICKLE serialisation
+and receives TaskResult objects back.  Also demonstrates broadcast() to
+call every running copy of the service.
 
-Run 1_router.py and 2_worker.py first.
+Run 1_router.py and 2_service.py first.
 """
 
-from daffi import Client, TCPTransport
-from daffi import SerdeFormat, TCPTransport
+from daffi import Client, SerdeFormat, TCPTransport
 from models import Task, TaskResult, Priority
 
 if __name__ == "__main__":
-    caller = Client(app_name="task-caller", transport=TCPTransport("0.0.0.0", 6004))
-    conn = caller.connect()
+    caller = Client(client_name="task-caller", serde=SerdeFormat.PICKLE)
+    conn = caller.connect(TCPTransport("127.0.0.1", 6004))
 
-    rpc = conn.rpc(timeout=5, serde=SerdeFormat.PICKLE)
+    rpc = conn.rpc("tasks", timeout=5)
 
     tasks = [
         Task("t-001", "hello world", Priority.HIGH),
@@ -25,15 +24,15 @@ if __name__ == "__main__":
     for task in tasks:
         result: TaskResult = rpc.execute_task(task)
         print(
-            f"task {result.task_id}: worker={result.worker!r}  "
+            f"task {result.task_id}: handled_by={result.handled_by!r}  "
             f"output={result.output!r}  ok={result.success}"
         )
 
-    # cast() — broadcast to ALL workers.
-    cast = conn.cast(timeout=5, serde=SerdeFormat.PICKLE)
-    all_results = cast.execute_task(Task("t-broadcast", "broadcast payload"))
-    for worker_name, res in all_results.items():
-        print(f"[cast] {worker_name}: {res.output!r}")
+    # broadcast() — every running copy of the service.
+    broadcast = conn.broadcast("tasks", timeout=5)
+    all_results = broadcast.execute_task(Task("t-broadcast", "broadcast payload"))
+    for copy_id, res in all_results.items():
+        print(f"[broadcast] {copy_id}: {res.output!r}")
 
     caller.stop()
     print("Done.")

@@ -67,6 +67,7 @@ if _PROJECT_ROOT not in sys.path:
 # ── constants ──────────────────────────────────────────────────────────────────
 
 HOST = "127.0.0.1"
+SERVICE = "bench"  # what clients call: conn.rpc(SERVICE)
 TIMEOUT = 120  # generous: transferring 28 MiB can take several seconds
 
 MAX_BYTES_MESSAGE = (1 << 25) - 1  # 33_554_431
@@ -187,16 +188,15 @@ def _wait_for_port(port: int, timeout: float = 15.0) -> None:
 
 def _proc_service(runtime: str, host: str, port: int) -> None:
     _silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service(SERVICE)
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    svc = Service(
-        app_name="bigmsg-service", transport=TCPTransport(host, port), runtime=runtime
-    )
-    svc.start()
+    svc.start(TCPTransport(host, port), runtime=runtime)
     svc.join()
 
 
@@ -204,33 +204,30 @@ def _proc_router(runtime: str, host: str, port: int) -> None:
     _silence_subprocess(runtime)
     from daffi import Router, TCPTransport
 
-    r = Router(
-        app_name="bigmsg-router", transport=TCPTransport(host, port), runtime=runtime
-    )
-    r.start()
+    r = Router()
+    r.start(TCPTransport(host, port), runtime=runtime)
     r.join()
 
 
-def _proc_worker(runtime: str, host: str, port: int) -> None:
+def _proc_routed_service(runtime: str, host: str, port: int) -> None:
     _silence_subprocess(runtime)
     import time as _t
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(SERVICE)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    client = Client(
-        app_name="bigmsg-worker", transport=TCPTransport(host, port), runtime=runtime
-    )
-    client.connect()
+    service.connect_to_router(TCPTransport(host, port), runtime=runtime)
     try:
         while True:
             _t.sleep(1)
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        client.stop()
+        service.stop()
 
 
 # ── measurement helpers ───────────────────────────────────────────────────────
@@ -322,7 +319,7 @@ def _run_all_formats(conn, layout_name: str) -> None:
         first_format = False
 
         serde = getattr(SerdeFormat, serde_attr)
-        proxy = conn.rpc(timeout=TIMEOUT, serde=serde)
+        proxy = conn.rpc(SERVICE, timeout=TIMEOUT, serde=serde)
 
         for size_label, n_bytes in sizes:
             payload = payload_fn(n_bytes)
@@ -349,12 +346,8 @@ def bench_direct() -> None:
         _wait_for_port(port)
         time.sleep(0.15)  # let Service fully initialise
 
-        client = Client(
-            app_name="bigmsg-direct-caller",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
         try:
             _run_all_formats(conn, "Direct (Client → Service)")
         finally:
@@ -365,7 +358,7 @@ def bench_direct() -> None:
 
 
 def bench_via_router() -> None:
-    """Router layout: Client → Router → Worker."""
+    """Router layout: Client → Router → Service."""
     from daffi import Client, TCPTransport
 
     port = _free_port()
@@ -373,23 +366,19 @@ def bench_via_router() -> None:
         target=_proc_router, args=(active_runtime(), HOST, port), daemon=True
     )
     wproc = mp.Process(
-        target=_proc_worker, args=(active_runtime(), HOST, port), daemon=True
+        target=_proc_routed_service, args=(active_runtime(), HOST, port), daemon=True
     )
 
     rproc.start()
     try:
         _wait_for_port(port)
         wproc.start()
-        time.sleep(0.5)  # let worker register its echo callback
 
-        client = Client(
-            app_name="bigmsg-router-caller",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = client.connect()
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
         try:
-            _run_all_formats(conn, "Via Router (Client → Router → Worker)")
+            conn.wait_for_services(SERVICE, timeout=30)
+            _run_all_formats(conn, "Via Router (Client → Router → Service)")
         finally:
             _quiet_teardown(client.stop)
     finally:

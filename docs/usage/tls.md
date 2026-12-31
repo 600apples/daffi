@@ -15,34 +15,32 @@ Configure TLS on the server-side transport:
 ```python
 from daffi import Router, TCPTransport
 
-router = Router(
-    transport=TCPTransport(
+router = Router()
+router.start(
+    TCPTransport(
         "127.0.0.1",
         6000,
         tls=True,
         cert="/path/to/server.crt",
         key="/path/to/server.key",
-    ),
+    )
 )
-
-router.start()
 ```
 
-Configure the Client with the trusted CA certificate:
+Configure the clients, and the services that connect to a Router, with the trusted CA certificate:
 
 ```python
 from daffi import Client, TCPTransport
 
-client = Client(
-    transport=TCPTransport(
+client = Client()
+conn = client.connect(
+    TCPTransport(
         "127.0.0.1",
         6000,
         tls=True,
         ca="/path/to/ca.crt",
-    ),
+    )
 )
-
-conn = client.connect()
 ```
 
 Inline PEM works the same way:
@@ -83,23 +81,23 @@ Set `ca` on the listening transport and give the client matching `cert` / `key` 
 
 ```python
 # Server — require client certificates
-Service(
-    transport=TCPTransport(
+service.start(
+    TCPTransport(
         "0.0.0.0", 5443,
         tls=True,
         cert=server_cert, key=server_key,
         ca=client_ca,
-    ),
+    )
 )
 
 # Client — present an identity the server trusts
-Client(
-    transport=TCPTransport(
+client.connect(
+    TCPTransport(
         "127.0.0.1", 5443,
         tls=True,
         ca=server_ca,
         cert=client_cert, key=client_key,
-    ),
+    )
 )
 ```
 
@@ -122,10 +120,3 @@ openssl x509 -req -days 365 -in server.csr -CA ca.crt -CAkey ca.key \
 ```
 
 Use `ca.crt` as the `ca` on the client side. A self-signed certificate is not in the system trust store, so a client without `ca` refuses it; pass `verify=False` only for throwaway local testing.
-
----
-
-## Related security controls
-
-- **`auth_token=`** — shared secret checked during the handshake. On TCP, using `auth_token` requires `tls=True`.
-- **`serdes=SerdeFormat.SAFE`** — refuse pickle deserialization on the receiver. See [Serialization](serialization.md).

@@ -27,7 +27,7 @@
 <body>
 
 <h1>daffi browser caller — Router <span class="badge">MSGPACK</span></h1>
-<p>Browser → Router → Python worker, all using binary msgpack serialisation.</p>
+<p>Browser → Router → Python service, all using binary msgpack serialisation.</p>
 
 <div class="card">
   <label>Router WebSocket URL</label>
@@ -80,7 +80,7 @@
     log(`Connecting to router at ${url} …`, 'inf');
     try {
       client = new DaffiClient('browser-mp-caller', {
-        wsUrl:          url,
+        serde:          'msgpack',  // for every call that does not name its own
         autoreconnect:  true,   // reconnect automatically when the router restarts
         reconnectDelay: 2000,   // first retry after 2 s; then 4 s, 8 s … up to 60 s
       });
@@ -91,7 +91,7 @@
           setConnected(e.type === 'connected');
         }
       });
-      conn = await client.connect();
+      conn = await client.connect(url);
       log('Connected to router! (auto-reconnect enabled)', 'ok');
       setConnected(true);
     } catch (err) {
@@ -114,7 +114,7 @@
     catch { log('Invalid JSON in records field', 'err'); return; }
     log(`→ summarise(${records.length} records) …`);
     try {
-      const result = await conn.rpc({ serde: 'msgpack', timeout: 5000 }).summarise(records);
+      const result = await conn.rpc('records', { timeout: 5000 }).summarise(records);
       log(`← summarise = ${JSON.stringify(result, null, 2)}`, 'ok');
     } catch (err) { log(`Error: ${err}`, 'err'); }
   };
@@ -126,7 +126,7 @@
     catch { log('Invalid JSON in item field', 'err'); return; }
     log(`→ transform(${JSON.stringify(item)}) …`);
     try {
-      const result = await conn.rpc({ serde: 'msgpack', timeout: 5000 }).transform(item);
+      const result = await conn.rpc('records', { timeout: 5000 }).transform(item);
       log(`← transform = ${JSON.stringify(result)}`, 'ok');
     } catch (err) { log(`Error: ${err}`, 'err'); }
   };

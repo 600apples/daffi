@@ -1,13 +1,14 @@
 """
-Integration tests for cast() — blocking fan-out broadcast.
+Integration tests for broadcast() — blocking fan-out.
 
-cast() sends a call to *all* registered workers that expose the requested
-method and returns a ``{worker_name: result}`` dict.  cast_nowait() does the
-same without waiting for responses.
+broadcast("x") sends a call to *every* running copy of the service "x" and
+returns a ``{node: result}`` dict; the keys are generated node ids.
+broadcast_nowait() does the same without waiting for responses.
 
 Layout
 ------
-Client → Router → N Workers
+Client → Router → N copies of one service (+ another service that must not be
+reached)
 """
 
 from __future__ import annotations
@@ -20,54 +21,52 @@ import pytest
 
 from .conftest import (
     HOST,
+    SERVICE,
     TIMEOUT,
+    wait_for_copies,
     wait_for_port,
-    wait_for_members,
+    wait_for_services,
     silence_subprocess,
     quiet_kill,
+    proc_routed_service,
     proc_router,
 )
 
-N_WORKERS = 5  # number of worker processes for cast tests
+N_COPIES = 5  # number of service processes for broadcast tests
+COPIED = "broadcast-target"  # the service that runs N_COPIES times
 
 
 # ── subprocess entry points ───────────────────────────────────────────────────
 
 
-def _worker(runtime: str, port: int, worker_id: int) -> None:
+def _routed_copy(runtime: str, port: int, copy_id: int) -> None:
     silence_subprocess(runtime)
-    import time as _time
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service(COPIED)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    @callback
+    @service.callback
     def identity(value: int) -> int:
         return value
 
-    client = Client(
-        app_name=f"cast-worker-{worker_id:02d}",
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-    )
-    client.connect()
-    try:
-        while True:
-            _time.sleep(1)
-    except (KeyboardInterrupt, SystemExit):
-        pass
-    finally:
-        client.stop()
+    @service.callback
+    def which_copy() -> int:
+        return copy_id
+
+    service.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
+    service.join()
 
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
 
 
 @pytest.fixture
-def cast_setup(free_port):
-    """Start Router + N_WORKERS worker subprocesses; yield the router port."""
+def broadcast_setup(free_port):
+    """Start Router + N_COPIES service subprocesses; yield the router port."""
     rproc = mp.Process(
         target=proc_router,
         args=(
@@ -79,127 +78,144 @@ def cast_setup(free_port):
     rproc.start()
     wait_for_port(free_port)
 
-    worker_procs = []
-    for i in range(N_WORKERS):
+    service_procs = []
+    for i in range(N_COPIES):
         p = mp.Process(
-            target=_worker, args=(active_runtime(), free_port, i), daemon=True
+            target=_routed_copy, args=(active_runtime(), free_port, i), daemon=True
         )
         p.start()
-        worker_procs.append(p)
+        service_procs.append(p)
 
-    expected = {f"cast-worker-{i:02d}" for i in range(N_WORKERS)}
-    wait_for_members(free_port, expected, timeout=15.0, probe_name="cast-setup-probe")
+    wait_for_copies(free_port, COPIED, N_COPIES)
 
     yield free_port
 
-    for p in worker_procs:
+    for p in service_procs:
         quiet_kill(p)
     quiet_kill(rproc)
+
+
+@pytest.fixture
+def other_service(broadcast_setup):
+    """One more service on the same router, which offers ``echo`` too."""
+    proc = mp.Process(
+        target=proc_routed_service,
+        args=(active_runtime(), broadcast_setup),
+        daemon=True,
+    )
+    proc.start()
+    wait_for_services(broadcast_setup, SERVICE)
+    yield SERVICE
+    quiet_kill(proc)
 
 
 # ── tests ─────────────────────────────────────────────────────────────────────
 
 
-class TestCastBroadcast:
-    """cast() fan-out tests via Router → N Workers."""
+class TestBroadcast:
+    """broadcast() fan-out tests via Router → N copies of a service."""
 
-    def _connect(self, port: int, name: str):
+    def _connect(self, port: int):
         from daffi import Client, TCPTransport
 
-        client = Client(
-            app_name=name, transport=TCPTransport(HOST, port), runtime=active_runtime()
-        )
-        conn = client.connect()
+        client = Client()
+        conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
         return client, conn
 
-    def test_cast_reaches_all_workers(self, cast_setup):
-        """cast() returns one entry per worker."""
-        client, conn = self._connect(cast_setup, "cast-caller-reach")
+    def test_broadcast_reaches_all_copies(self, broadcast_setup):
+        """broadcast() returns one entry per copy."""
+        client, conn = self._connect(broadcast_setup)
         try:
-            results = conn.cast(timeout=TIMEOUT).echo("ping")
+            results = conn.broadcast(COPIED, timeout=TIMEOUT).echo("ping")
             assert isinstance(results, dict)
-            assert len(results) == N_WORKERS
+            assert len(results) == N_COPIES
         finally:
             client.stop()
 
-    def test_cast_all_values_correct(self, cast_setup):
-        """Every worker echoes the payload unchanged."""
-        client, conn = self._connect(cast_setup, "cast-caller-values")
+    def test_broadcast_all_values_correct(self, broadcast_setup):
+        """Every copy echoes the payload unchanged."""
+        client, conn = self._connect(broadcast_setup)
         payload = {"test": "broadcast", "numbers": [1, 2, 3]}
         try:
-            results = conn.cast(timeout=TIMEOUT).echo(payload)
+            results = conn.broadcast(COPIED, timeout=TIMEOUT).echo(payload)
+            assert len(results) == N_COPIES
             assert all(v == payload for v in results.values())
         finally:
             client.stop()
 
-    def test_cast_worker_names_in_result(self, cast_setup):
-        """Result keys are the worker app_names."""
-        client, conn = self._connect(cast_setup, "cast-caller-names")
+    def test_broadcast_result_has_each_copy_once(self, broadcast_setup):
+        """Every copy answers for itself, under a key that stays the same."""
+        client, conn = self._connect(broadcast_setup)
         try:
-            results = conn.cast(timeout=TIMEOUT).echo("name-check")
-            expected_names = {f"cast-worker-{i:02d}" for i in range(N_WORKERS)}
-            assert set(results.keys()) == expected_names
+            results = conn.broadcast(COPIED, timeout=TIMEOUT).which_copy()
+            assert sorted(results.values()) == list(range(N_COPIES))
+            assert conn.broadcast(COPIED, timeout=TIMEOUT).which_copy() == results
         finally:
             client.stop()
 
-    def test_cast_identity_int(self, cast_setup):
-        """cast() with an integer argument."""
-        client, conn = self._connect(cast_setup, "cast-caller-int")
+    def test_broadcast_identity_int(self, broadcast_setup):
+        """broadcast() with an integer argument."""
+        client, conn = self._connect(broadcast_setup)
         try:
-            results = conn.cast(timeout=TIMEOUT).identity(99)
+            results = conn.broadcast(COPIED, timeout=TIMEOUT).identity(99)
+            assert len(results) == N_COPIES
             assert all(v == 99 for v in results.values())
         finally:
             client.stop()
 
-    def test_cast_string_payload(self, cast_setup):
-        client, conn = self._connect(cast_setup, "cast-caller-str")
+    def test_broadcast_string_payload(self, broadcast_setup):
+        client, conn = self._connect(broadcast_setup)
         try:
-            results = conn.cast(timeout=TIMEOUT).echo("hello broadcast")
-            assert len(results) == N_WORKERS
+            results = conn.broadcast(COPIED, timeout=TIMEOUT).echo("hello broadcast")
+            assert len(results) == N_COPIES
             assert all(v == "hello broadcast" for v in results.values())
         finally:
             client.stop()
 
-    def test_cast_large_payload(self, cast_setup):
-        """cast() works with a payload that is several KB."""
-        client, conn = self._connect(cast_setup, "cast-caller-large")
+    def test_broadcast_large_payload(self, broadcast_setup):
+        """broadcast() works with a payload that is several KB."""
+        client, conn = self._connect(broadcast_setup)
         payload = list(range(5_000))
         try:
-            results = conn.cast(timeout=TIMEOUT).echo(payload)
-            assert len(results) == N_WORKERS
+            results = conn.broadcast(COPIED, timeout=TIMEOUT).echo(payload)
+            assert len(results) == N_COPIES
             assert all(v == payload for v in results.values())
         finally:
             client.stop()
 
-    def test_cast_multiple_sequential_calls(self, cast_setup):
-        """Same connection can cast() several times in a row."""
-        client, conn = self._connect(cast_setup, "cast-caller-seq")
+    def test_broadcast_multiple_sequential_calls(self, broadcast_setup):
+        """Same connection can broadcast() several times in a row."""
+        client, conn = self._connect(broadcast_setup)
         try:
             for i in range(5):
-                results = conn.cast(timeout=TIMEOUT).echo(i)
-                assert len(results) == N_WORKERS
+                results = conn.broadcast(COPIED, timeout=TIMEOUT).echo(i)
+                assert len(results) == N_COPIES
                 assert all(v == i for v in results.values())
         finally:
             client.stop()
 
-    def test_cast_nowait_does_not_raise(self, cast_setup):
-        """cast_nowait() must not block or raise; it's fire-and-forget."""
-        client, conn = self._connect(cast_setup, "cast-caller-nowait")
+    def test_broadcast_nowait_does_not_raise(self, broadcast_setup):
+        """broadcast_nowait() must not block or raise; it's fire-and-forget."""
+        client, conn = self._connect(broadcast_setup)
         try:
-            # cast_nowait returns immediately with no result to check.
-            conn.cast_nowait().echo("fire-and-forget")
-            # Give workers a moment to process before teardown.
+            # broadcast_nowait returns immediately with no result to check.
+            conn.broadcast_nowait(COPIED).echo("fire-and-forget")
+            # Give services a moment to process before teardown.
             time.sleep(0.1)
         finally:
             client.stop()
 
-    def test_cast_targeted_single_worker(self, cast_setup):
-        """cast(receiver=name) targets only one specific worker."""
-        target = "cast-worker-00"
-        client, conn = self._connect(cast_setup, "cast-caller-targeted")
+    def test_broadcast_reaches_only_the_named_service(
+        self, broadcast_setup, other_service
+    ):
+        """A service with a method of the same name is left alone."""
+        client, conn = self._connect(broadcast_setup)
         try:
-            results = conn.cast(timeout=TIMEOUT, receiver=target).echo("targeted")
-            assert set(results.keys()) == {target}
-            assert results[target] == "targeted"
+            only = conn.broadcast(other_service, timeout=TIMEOUT).echo("targeted")
+            assert list(only.values()) == ["targeted"]
+
+            copies = conn.broadcast(COPIED, timeout=TIMEOUT).echo("targeted")
+            assert len(copies) == N_COPIES
+            assert not only.keys() & copies.keys()
         finally:
             client.stop()

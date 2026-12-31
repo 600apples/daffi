@@ -1,7 +1,9 @@
 const std = @import("std");
 const serde = @import("../serde.zig");
-const Mutex = @import("../misc.zig").Mutex;
+const misc = @import("../misc.zig");
+const Mutex = misc.Mutex;
 const Message = serde.Message;
+const Allocator = std.mem.Allocator;
 
 const TasksQueue = @This();
 
@@ -17,7 +19,72 @@ pub const max_pending_bytes: usize = 256 * 1024 * 1024;
 /// from it.
 pub const max_pending_events: usize = 65_536;
 
+/// The requests for one service.  Its workers take them from here themselves
+/// (see `take`): no thread stands in between, so a call wakes only the thread
+/// that runs it, and a busy service holds up no other.
+const Lane = struct {
+    id: u32,
+    /// Owned.  Gets the methods named `<name>.<method>`.
+    name: []const u8,
+    max_pending: usize,
+    byte_limit: usize,
+    queue: std.DoublyLinkedList = .{},
+    len: usize = 0,
+    bytes: usize = 0,
+    /// Cleared by `closeLane`: gets nothing any more, and nobody waits on it.
+    open: bool = true,
+    cond: misc.Condition = .{},
+    /// Threads in `cond`.  The lane is not freed before they are out.
+    waiting: usize = 0,
+    /// Waits to end without a message (see `wakeLane`).
+    wakeups: usize = 0,
+
+    fn push(self: *Lane, message: *Message) void {
+        self.queue.append(&message.queue_node);
+        self.len += 1;
+        self.bytes += message.data.len;
+        if (self.waiting > 0) self.cond.signal();
+    }
+
+    fn pop(self: *Lane) ?*Message {
+        const node = self.queue.popFirst() orelse return null;
+        const msg: *Message = @alignCast(@fieldParentPtr("queue_node", node));
+        self.len -= 1;
+        self.bytes -= msg.data.len;
+        return msg;
+    }
+};
+
+pub const Taken = union(enum) {
+    message: *Message,
+    /// Nothing there, or `wakeLane` was called.
+    empty,
+    /// The lane, or the whole connection, is closed.
+    closed,
+};
+
+pub const TakeMode = enum {
+    /// Wait for a request until the lane closes or `wakeLane` is called.
+    wait,
+    /// Only what is there already.
+    poll,
+    /// Like `poll`, but also from a lane that is closed.
+    drain,
+};
+
+/// Lifecycle events, and requests no lane is for.  The Python poller takes
+/// these.
 queue: std.DoublyLinkedList = .{},
+/// Guarded by `mutex`, like the lanes in it.
+lanes: std.ArrayList(*Lane) = .empty,
+/// What `lanes` was allocated with; set by the first `openLane`.
+lanes_allocator: ?Allocator = null,
+next_lane: u32 = 1,
+/// The connection ends: every `take` returns.
+closed: bool = false,
+/// Something was put in `queue` since the last `triggerWakeup`.  Requests in
+/// a lane do not concern the poller.
+unannounced: std.atomic.Value(bool) = .init(false),
 len: usize = 0,
 bytes: usize = 0,
 /// How many of `len` are EVENTS messages.
@@ -52,6 +119,122 @@ pub fn deinit(self: *TasksQueue) void {
     self.len = 0;
     self.bytes = 0;
     self.events = 0;
+    const allocator = self.lanes_allocator orelse return;
+    for (self.lanes.items) |lane| {
+        while (lane.pop()) |msg| msg.deinit();
+        allocator.free(lane.name);
+        allocator.destroy(lane);
+    }
+    self.lanes.deinit(allocator);
+}
+
+/// Open a lane for the methods of the service `name` and return its id, which
+/// is never used again.  Requests for them that already wait move there.
+pub fn openLane(self: *TasksQueue, allocator: Allocator, name: []const u8, max_lane_pending: usize, max_lane_bytes: usize) !u32 {
+    const lane = try allocator.create(Lane);
+    errdefer allocator.destroy(lane);
+    const owned = try allocator.dupe(u8, name);
+    errdefer allocator.free(owned);
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    if (self.closed) return error.ConnectionClosed;
+    self.lanes_allocator = allocator;
+    try self.lanes.append(allocator, lane);
+    lane.* = .{ .id = self.next_lane, .name = owned, .max_pending = max_lane_pending, .byte_limit = max_lane_bytes };
+    self.next_lane += 1;
+
+    var next = self.queue.first;
+    while (next) |node| {
+        next = node.next;
+        const msg: *Message = @alignCast(@fieldParentPtr("queue_node", node));
+        if (msg.getFlag() != .REQUEST or !std.mem.eql(u8, serviceOf(msg), name)) continue;
+        self.queue.remove(node);
+        self.len -= 1;
+        self.bytes -= msg.data.len;
+        lane.push(msg);
+    }
+    return lane.id;
+}
+
+/// The next request in lane `id`.
+pub fn take(self: *TasksQueue, id: u32, mode: TakeMode) Taken {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    while (true) {
+        // It cannot be freed while this thread is counted in `waiting`.
+        const lane = self.findLane(id) orelse return .closed;
+        const open = lane.open and !self.closed;
+        if (open or mode == .drain) {
+            if (lane.pop()) |msg| return .{ .message = msg };
+        }
+        if (!open) {
+            self.freeIfUnused(lane);
+            return .closed;
+        }
+        if (mode != .wait) return .empty;
+        if (lane.wakeups > 0) {
+            lane.wakeups -= 1;
+            return .empty;
+        }
+        lane.waiting += 1;
+        lane.cond.wait(&self.mutex);
+        lane.waiting -= 1;
+    }
+}
+
+/// End one `take`: the one that waits now, or the next that would.
+pub fn wakeLane(self: *TasksQueue, id: u32) void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    const lane = self.findLane(id) orelse return;
+    lane.wakeups += 1;
+    lane.cond.signal();
+}
+
+/// Send everyone waiting on lane `id` away.  What is left in it can be taken
+/// with `take(id, .drain)`; new requests for the service go to `queue`.
+pub fn closeLane(self: *TasksQueue, id: u32) void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    const lane = self.findLane(id) orelse return;
+    lane.open = false;
+    lane.cond.broadcast();
+}
+
+/// The connection ends: no `take` waits any more.
+pub fn close(self: *TasksQueue) void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    self.closed = true;
+    for (self.lanes.items) |lane| lane.cond.broadcast();
+}
+
+fn findLane(self: *TasksQueue, id: u32) ?*Lane {
+    for (self.lanes.items) |lane| if (lane.id == id) return lane;
+    return null;
+}
+
+fn freeIfUnused(self: *TasksQueue, lane: *Lane) void {
+    if (lane.open or lane.waiting > 0 or lane.len > 0) return;
+    const i = std.mem.indexOfScalar(*Lane, self.lanes.items, lane) orelse return;
+    _ = self.lanes.swapRemove(i);
+    const allocator = self.lanes_allocator.?;
+    allocator.free(lane.name);
+    allocator.destroy(lane);
+}
+
+/// The service a request is for.  A service name may contain dots, a method
+/// name does not.
+pub fn serviceOf(message: *Message) []const u8 {
+    const name = message.getFuncName();
+    return name[0 .. std.mem.lastIndexOfScalar(u8, name, '.') orelse 0];
+}
+
+fn laneFor(self: *TasksQueue, message: *Message) ?*Lane {
+    if (self.lanes.items.len == 0) return null;
+    const service = serviceOf(message);
+    for (self.lanes.items) |lane| if (lane.open and std.mem.eql(u8, lane.name, service)) return lane;
+    return null;
 }
 
 /// Tell Python the queue has work, unless an earlier wakeup is still
@@ -59,6 +242,8 @@ pub fn deinit(self: *TasksQueue) void {
 /// once Python wakes it may pop and free it.
 pub fn triggerWakeup(self: *TasksQueue) void {
     if (no_fds) return;
+    if (!self.unannounced.load(.acquire)) return;
+    self.unannounced.store(false, .release);
     if (self.armed.swap(true, .acq_rel)) return;
     self.fd_mutex.lock();
     defer self.fd_mutex.unlock();
@@ -94,7 +279,10 @@ pub fn setRequestFd(self: *TasksQueue, fd: i32) void {
     self.request_fd = fd;
     self.fd_mutex.unlock();
     self.armed.store(false, .release);
-    if (fd >= 0 and self.pending() > 0) self.triggerWakeup();
+    if (fd >= 0 and self.pending() > 0) {
+        self.unannounced.store(true, .release);
+        self.triggerWakeup();
+    }
 }
 
 pub fn setLifecycleFd(self: *TasksQueue, fd: i32) void {
@@ -129,10 +317,17 @@ pub fn tryPushEvent(self: *TasksQueue, message: *Message) bool {
 
 /// Queue a request unless `max_pending` requests or `byte_limit` bytes are
 /// already waiting.  One request is always taken into an empty queue, so a
-/// single message larger than the limit is not refused forever.
+/// single message larger than the limit is not refused forever.  A lane has
+/// limits of its own.
 pub fn tryPushRequest(self: *TasksQueue, message: *Message) bool {
     self.mutex.lock();
     defer self.mutex.unlock();
+    if (self.laneFor(message)) |lane| {
+        if (lane.len >= lane.max_pending) return false;
+        if (lane.len > 0 and lane.bytes + message.data.len > lane.byte_limit) return false;
+        lane.push(message);
+        return true;
+    }
     if (self.len >= max_pending) return false;
     if (self.len > 0 and self.bytes + message.data.len > self.byte_limit) return false;
     self.append(message);
@@ -144,6 +339,7 @@ fn append(self: *TasksQueue, message: *Message) void {
     self.len += 1;
     self.bytes += message.data.len;
     if (message.getFlag() == .EVENTS) self.events += 1;
+    self.unannounced.store(true, .release);
 }
 
 pub fn pending(self: *TasksQueue) usize {
@@ -191,4 +387,125 @@ test "TasksQueue drops events past its event limit" {
     try std.testing.expectEqual(@as(usize, 1), q.events);
     const again = try serde.createEventMessage(std.testing.allocator, 0, "peer", "connected");
     try std.testing.expect(q.tryPushEvent(again));
+}
+
+fn testCall(uuid: u16, func_name: []const u8) !*Message {
+    var raw = try serde.RawMessage.create(std.testing.allocator, "1", uuid, .REQUEST, .JSON, false, true, "caller", "svc", func_name);
+    return Message.fromRawMessage(std.testing.allocator, &raw);
+}
+
+fn expectTaken(q: *TasksQueue, lane: u32, uuid: u16) !void {
+    const msg = q.take(lane, .drain).message;
+    defer msg.deinit();
+    try std.testing.expectEqual(uuid, msg.getUuid());
+}
+
+test "TasksQueue sorts requests into the lanes of their services" {
+    var q = TasksQueue{};
+    defer q.deinit();
+    const alloc = std.testing.allocator;
+
+    // Queued before the lane opened: these move into it, in order.
+    try std.testing.expect(q.tryPushRequest(try testCall(1, "a.b.f")));
+    try std.testing.expect(q.tryPushRequest(try testCall(2, "a.f")));
+    try std.testing.expect(q.tryPushRequest(try testCall(3, "a.b.f")));
+    const dotted = try q.openLane(alloc, "a.b", 10, 1000);
+    const plain = try q.openLane(alloc, "a", 10, 1000);
+    try std.testing.expectEqual(@as(usize, 0), q.pending());
+    try std.testing.expectEqual(@as(usize, 0), q.bytes);
+
+    q.unannounced.store(false, .release);
+    try std.testing.expect(q.tryPushRequest(try testCall(4, "a.b.g")));
+    // The poller is not told about a request in a lane.
+    try std.testing.expect(!q.unannounced.load(.acquire));
+    try std.testing.expect(q.tryPushRequest(try testCall(5, "c.f")));
+    try std.testing.expect(q.tryPushRequest(try testCall(6, "nodot")));
+    try std.testing.expect(q.unannounced.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), q.pending());
+
+    for ([_]u16{ 1, 3, 4 }) |uuid| try expectTaken(&q, dotted, uuid);
+    try std.testing.expect(q.take(dotted, .drain) == .empty);
+    try expectTaken(&q, plain, 2);
+}
+
+test "TasksQueue lanes have limits of their own" {
+    var q = TasksQueue{};
+    defer q.deinit();
+    const full = try q.openLane(std.testing.allocator, "a", 1, 1000);
+    const other = try q.openLane(std.testing.allocator, "b", 1, 1000);
+    try std.testing.expect(q.tryPushRequest(try testCall(1, "a.f")));
+    const refused = try testCall(2, "a.f");
+    defer refused.deinit();
+    try std.testing.expect(!q.tryPushRequest(refused));
+    try std.testing.expect(q.tryPushRequest(try testCall(3, "b.f")));
+    try expectTaken(&q, full, 1);
+    try expectTaken(&q, other, 3);
+}
+
+test "TasksQueue: a closed lane can be emptied, then is gone" {
+    var q = TasksQueue{};
+    defer q.deinit();
+    const lane = try q.openLane(std.testing.allocator, "a", 10, 1000);
+    try std.testing.expect(q.tryPushRequest(try testCall(1, "a.f")));
+    q.closeLane(lane);
+    try std.testing.expect(q.take(lane, .wait) == .closed);
+    // No longer for the lane.
+    try std.testing.expect(q.tryPushRequest(try testCall(2, "a.f")));
+    try expectTaken(&q, lane, 1);
+    try std.testing.expect(q.take(lane, .drain) == .closed);
+    try std.testing.expectEqual(@as(usize, 0), q.lanes.items.len);
+    try std.testing.expect(q.take(lane, .wait) == .closed);
+    try std.testing.expectEqual(@as(usize, 1), q.pending());
+    // Opened again, it is another lane.
+    try std.testing.expect(try q.openLane(std.testing.allocator, "a", 10, 1000) != lane);
+}
+
+test "TasksQueue.take waits for a request, a wakeup or the end" {
+    const Waiter = struct {
+        queue: *TasksQueue,
+        lane: u32,
+        taken: Taken = .empty,
+
+        fn run(self: *@This()) void {
+            self.taken = self.queue.take(self.lane, .wait);
+        }
+        fn untilWaiting(self: *@This()) void {
+            while (true) {
+                self.queue.mutex.lock();
+                const waiting = self.queue.findLane(self.lane).?.waiting;
+                self.queue.mutex.unlock();
+                if (waiting == 1) return;
+                std.Thread.yield() catch {};
+            }
+        }
+    };
+    var q = TasksQueue{};
+    defer q.deinit();
+    const lane = try q.openLane(std.testing.allocator, "a", 10, 1000);
+    var waiter = Waiter{ .queue = &q, .lane = lane };
+
+    var thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    waiter.untilWaiting();
+    try std.testing.expect(q.tryPushRequest(try testCall(7, "a.f")));
+    thread.join();
+    try std.testing.expectEqual(@as(u16, 7), waiter.taken.message.getUuid());
+    waiter.taken.message.deinit();
+
+    thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    waiter.untilWaiting();
+    q.wakeLane(lane);
+    thread.join();
+    try std.testing.expect(waiter.taken == .empty);
+    // Nobody waits now: the next one does not start to.
+    q.wakeLane(lane);
+    try std.testing.expect(q.take(lane, .wait) == .empty);
+
+    inline for (.{ TasksQueue.close, TasksQueue.closeLane }, .{ .{&q}, .{ &q, lane } }) |end, args| {
+        q.closed = false;
+        thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+        waiter.untilWaiting();
+        @call(.auto, end, args);
+        thread.join();
+        try std.testing.expect(waiter.taken == .closed);
+    }
 }

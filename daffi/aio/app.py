@@ -1,22 +1,22 @@
 """
-Async application classes: AsyncRouter, AsyncService, and AsyncClient.
+The async nodes: AsyncRouter, AsyncClient, and the node that runs services.
 
 Usage::
 
-    from daffi.aio import AsyncClient, AsyncService, AsyncRouter
+    from daffi.aio import AsyncClient, AsyncRouter
 
     async def main():
-        client = AsyncClient(app_name="caller", transport=TCPTransport("127.0.0.1", 6000))
-        conn = await client.connect()
+        client = AsyncClient(client_name="caller")
+        conn = await client.connect(TCPTransport("127.0.0.1", 6000))
 
-        result = await conn.rpc(timeout=5).multiply(6, 7)
+        result = await conn.rpc("calc", timeout=5).multiply(6, 7)
 
         await client.stop()
 
-These classes inherit all constructor arguments, the logger, app_name
-generation, transport selection, and event-handler registration from the
-sync :class:`~daffi.app.Application` base.  Only the threading primitives
-and the async lifecycle methods (``connect``, ``join``,
+These classes take the arguments of their sync counterparts and inherit the
+logger, name generation, transport selection, and event-handler
+registration from the sync :class:`~daffi.app.Application` base.  Only the
+threading primitives and the async lifecycle methods (``connect``, ``join``,
 ``stop``) are overridden.
 """
 
@@ -24,21 +24,26 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import os
 
 from .. import dfcore
 
 from daffi.app import (
     Application,
-    Runtime,
+    CallerMixin,
     MultipleTransportMixin,
+    Runtime,
     ServerMode,
+    ServiceNodeMixin,
     SingleTransportMixin,
+    _coerce_serde,
 )
-from daffi.exceptions import Evicted, InitializationError
+from daffi._serialization import SerdeFormat
+from daffi.exceptions import Disconnected, Evicted, InitializationError
 from daffi._bindings import invalidate_members
 from daffi._signals import SIGNAL_POLL_S
 from daffi._rpc_proxy import RpcProxy
-from daffi.transports import TCPTransport, UnixTransport
+from daffi.transports import TCPTransport, Transport, TransportArg, UnixTransport
 
 from daffi.aio._rpc_proxy import (
     AsyncRpcProxy,
@@ -46,6 +51,7 @@ from daffi.aio._rpc_proxy import (
     AsyncResponseNotifier,
 )
 from daffi.aio._task_dispatcher import AsyncTaskDispatcher
+from daffi.aio._workers import AsyncWorkers
 
 # ---------------------------------------------------------------------------
 # AsyncApplication — base with asyncio primitives
@@ -61,8 +67,6 @@ class AsyncApplication(Application):
     """
 
     def __init__(self, *args, **kwargs) -> None:
-        # Same default as the sync dispatcher (one callback at a time).
-        kwargs.setdefault("workers", AsyncTaskDispatcher.DEFAULT_WORKERS)
         super().__init__(*args, **kwargs)
         # Replace threading.Event / threading.Lock with asyncio equivalents.
         self._stop_event: asyncio.Event = asyncio.Event()
@@ -130,7 +134,6 @@ class AsyncApplication(Application):
 
     async def stop(self, *args, **kwargs) -> None:
         """Abstract async teardown — subclasses implement the actual logic."""
-        self._unregister_executor_subscriber()
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +145,7 @@ class AsyncServerMixin:
     """Async counterpart of :class:`~daffi.app.ServerMixin`."""
 
     async def start(self) -> None:
-        """Bind the server, register executors, launch the dispatcher.
+        """Bind the server and launch the dispatcher.
 
         All or nothing: if any step fails, every listener is closed, every
         peer that already connected is dropped, and the error is raised.
@@ -156,7 +159,7 @@ class AsyncServerMixin:
         try:
             if self.server_mode == ServerMode.SERVICE:
                 if not self._task_dispatcher:
-                    self._task_dispatcher = AsyncTaskDispatcher(workers=self.workers)
+                    self._task_dispatcher = AsyncTaskDispatcher()
             loop = asyncio.get_running_loop()
             self._conn_num = await loop.run_in_executor(
                 None, self._add_native_listeners
@@ -170,11 +173,6 @@ class AsyncServerMixin:
                     self._conn_num, self._exposed_names()
                 )
             await loop.run_in_executor(None, dfcore.startServer, self._conn_num)
-            self._register_executors()
-            if self.server_mode == ServerMode.SERVICE:
-                RpcProxy._process_service_handshake(
-                    self._conn_num, self._exposed_names()
-                )
         except BaseException:
             await self._abort_start()
             raise
@@ -192,12 +190,10 @@ class AsyncServerMixin:
                     None, dfcore.stopServer, conn_num
                 )
             self._shutdown_send_executor()
-            self._unregister_executor_subscriber()
 
     async def stop(self, *_, **__) -> None:
         """Stop the server and release resources."""
         self._intentionally_stopped = True
-        self._unregister_executor_subscriber()
         async with self._stop_lock:
             if self._stop_event.is_set():
                 return
@@ -229,119 +225,58 @@ class AsyncRouter(AsyncServerMixin, AsyncApplication[MultipleTransportMixin]):
     Example::
 
         async def main():
-            router = AsyncRouter(transport=TCPTransport("127.0.0.1", 6000))
-            await router.start()
+            router = AsyncRouter()
+            await router.start(TCPTransport("127.0.0.1", 6000))
             await router.join()
     """
 
     server_mode = ServerMode.ROUTER
 
+    def __init__(self) -> None:
+        super().__init__()
 
-# ---------------------------------------------------------------------------
-# AsyncService
-# ---------------------------------------------------------------------------
-
-
-class AsyncService(AsyncServerMixin, AsyncApplication[MultipleTransportMixin]):
-    """Async service that exposes ``@callback`` functions.
-
-    Example::
-
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncService
-
-        @callback
-        async def add(a: int, b: int) -> int:
-            return a + b
-
-        async def main():
-            svc = AsyncService(transport=TCPTransport("127.0.0.1", 5000))
-            await svc.start()
-            await svc.join()
-    """
-
-    server_mode = ServerMode.SERVICE
-
-
-# ---------------------------------------------------------------------------
-# AsyncClient
-# ---------------------------------------------------------------------------
-
-
-class AsyncClient(AsyncApplication[SingleTransportMixin]):
-    """Async client that connects to a Router or Service.
-
-    Example::
-
-        async def main():
-            client = AsyncClient(
-                app_name="caller", transport=TCPTransport("127.0.0.1", 6000)
-            )
-            conn = await client.connect()
-
-            result = await conn.rpc(timeout=5).multiply(6, 7)
-            await conn.wait_for_members("worker")
-
-            await client.stop()
-    """
-
-    # ------------------------------------------------------------------
-    # Public lifecycle
-    # ------------------------------------------------------------------
-
-    async def connect(self) -> AsyncClientConnection:
-        """Connect to the server and return an :class:`AsyncClientConnection`.
-
-        Raises:
-            RuntimeError: If already connected.
-            InitializationError: If the native layer cannot connect.
-        """
+    async def start(
+        self,
+        transport: TransportArg,
+        *,
+        auth_token: str | None = None,
+        runtime: Runtime | str | None = None,
+    ) -> None:
+        """Listen on *transport*.  See :meth:`daffi.Router.start`."""
         if self._conn_num is not None:
-            raise RuntimeError("Client is already connected")
+            raise RuntimeError("AsyncRouter is already started")
+        self._configure(transport, runtime, auth_token)
+        await super().start()
+
+
+# ---------------------------------------------------------------------------
+# AsyncConnectionMixin — the connecting side of AsyncClient and service nodes
+# ---------------------------------------------------------------------------
+
+
+class AsyncConnectionMixin:
+    """Async counterpart of :class:`~daffi.app.ConnectionMixin`."""
+
+    async def _open_connection(self) -> None:
+        """Connect for the first time, or again after ``stop()``."""
         self._loop = asyncio.get_running_loop()
-        # A client can connect again after stop().
         self._intentionally_stopped = False
         self._stop_event.clear()
         self._connection_error = None
         self._disconnected = False
         await self._do_connect()
-        return AsyncClientConnection(self)
 
-    async def join(self) -> None:
-        """Block until stopped; attempt one reconnect on a background disconnect.
+    def _check_peer(self, peer_type: str) -> None:
+        """Raise if this node must not connect to a server of *peer_type*
+        (``"router"`` or ``"service"``)."""
 
-        On success returns normally — call :meth:`join` again to keep
-        blocking.  On failure re-raises the original disconnect error.
-        """
-        self._joining = True
-        try:
-            if not self._disconnected:
-                await self._wait_stopped()
-        finally:
-            self._joining = False
-
-        if self._disconnected:
-            err = self._connection_error
-            self.logger.info(
-                "Connection lost while joining; attempting one reconnect..."
-            )
-            if await self._try_reconnect():
-                return
-            if err is not None:
-                raise err
-            return
-
-        if self._connection_error is not None:
-            raise self._connection_error
-
-    async def stop(self, *_, **__) -> None:
-        """Stop the client: cancel the dispatcher tasks, then destroy the
+    async def _close_connection(self) -> None:
+        """Stop for good: cancel the dispatcher tasks, then destroy the
         native connection.
 
         Idempotent and safe to call from multiple coroutines concurrently.
         """
         self._intentionally_stopped = True
-        self._unregister_executor_subscriber()
         async with self._stop_lock:
             try:
                 await self._release_connection()
@@ -366,17 +301,13 @@ class AsyncClient(AsyncApplication[SingleTransportMixin]):
                 None, dfcore.stopClient, conn_num
             )
 
-    # ------------------------------------------------------------------
-    # Internal connect / reconnect
-    # ------------------------------------------------------------------
-
     async def _do_connect(self) -> None:
         """Low-level async connect: native slot → notifier → handshake →
         dispatcher → executors."""
         if self._task_dispatcher is None:
-            self._task_dispatcher = AsyncTaskDispatcher(workers=self.workers)
+            self._task_dispatcher = AsyncTaskDispatcher()
 
-        t = self.transport
+        t = self._transports[0]
         try:
             loop = asyncio.get_running_loop()
             self._conn_num = await loop.run_in_executor(
@@ -384,7 +315,7 @@ class AsyncClient(AsyncApplication[SingleTransportMixin]):
                 dfcore.startClient,
                 t.native_host,
                 t.native_port,
-                self.app_name,
+                self.name,
                 t.tls,
                 t.ca,
                 t.cert,
@@ -413,6 +344,7 @@ class AsyncClient(AsyncApplication[SingleTransportMixin]):
                 self._conn_num,
                 self._exposed_names(),
             )
+            self._check_peer(handshake["meta"]["type"])
         except Exception as exc:
             AsyncResponseNotifier.unregister(self._conn_num)
             conn_num, self._conn_num = self._conn_num, None
@@ -429,7 +361,6 @@ class AsyncClient(AsyncApplication[SingleTransportMixin]):
             f"has been connected successfully. connection info: {self.info}"
         )
         self._task_dispatcher.start_for_connection(self)
-        self._register_executors()
 
     async def _try_reconnect(self) -> bool:
         """Attempt one reconnection after a background disconnect.
@@ -479,3 +410,185 @@ class AsyncClient(AsyncApplication[SingleTransportMixin]):
                     self._connection_error = saved_error
                     self._stop_event.set()
                 return False
+
+
+# ---------------------------------------------------------------------------
+# AsyncServiceNode
+# ---------------------------------------------------------------------------
+
+
+class AsyncServiceNode(
+    ServiceNodeMixin,
+    AsyncConnectionMixin,
+    AsyncServerMixin,
+    AsyncApplication[MultipleTransportMixin],
+):
+    """Async counterpart of :class:`daffi.app.ServiceNode`."""
+
+    _kind = "asyncservice"
+    workers_class = AsyncWorkers
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._announce_tasks: set[asyncio.Task] = set()
+
+    async def start(self) -> None:
+        if self.server_mode is None:
+            await self._open_connection()
+        else:
+            await super().start()
+
+    async def stop(self, *_, **__) -> None:
+        if self._pid != os.getpid():
+            return
+        try:
+            if self.server_mode is None:
+                await self._close_connection()
+            else:
+                await super().stop()
+        finally:
+            self.hosted.close()
+
+    async def announce(self) -> None:
+        # Waits for the router's answer, so not on the loop.
+        await asyncio.get_running_loop().run_in_executor(None, super().announce)
+
+    async def announce_quietly(self) -> None:
+        try:
+            await self.announce()
+        except Exception as exc:
+            if not self._disconnected:
+                self.logger.warning(f"Could not announce the methods: {exc}")
+
+    def refresh(self) -> None:
+        self.hosted.refresh()
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._schedule_announce)
+
+    def _schedule_announce(self) -> None:
+        task = asyncio.ensure_future(self.announce_quietly())
+        self._announce_tasks.add(task)
+        task.add_done_callback(self._announce_tasks.discard)
+
+
+async def join_nodes(nodes: list[AsyncServiceNode]) -> None:
+    """Async counterpart of :func:`daffi.app.join_nodes`."""
+    while waiting := [node for node in nodes if not node._finished]:
+        for node in waiting:
+            if not node._disconnected:
+                continue
+            error = node._connection_error
+            node.logger.info("Connection to the router lost; reconnecting once...")
+            if not await node._try_reconnect() and not node._intentionally_stopped:
+                raise error or Disconnected("The router disconnected.")
+        try:
+            await asyncio.wait_for(waiting[0]._stop_event.wait(), SIGNAL_POLL_S)
+        except asyncio.TimeoutError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# AsyncClient
+# ---------------------------------------------------------------------------
+
+
+class AsyncClient(
+    CallerMixin, AsyncConnectionMixin, AsyncApplication[SingleTransportMixin]
+):
+    """Connects to a Router or a stand-alone Service and calls the methods
+    that services offer.  It offers nothing itself.
+
+    Example::
+
+        async def main():
+            client = AsyncClient(client_name="caller")
+            conn = await client.connect(TCPTransport("127.0.0.1", 6000))
+
+            result = await conn.rpc("calc", timeout=5).multiply(6, 7)
+
+            await client.stop()
+    """
+
+    def __init__(
+        self,
+        *,
+        client_name: str | None = None,
+        serde: SerdeFormat | None = None,
+    ) -> None:
+        """
+        Args:
+            client_name: Name of this client among its peers.  When omitted,
+                        the ``client_name`` of the class, else a generated
+                        one.  Must be unique: a newer connection takes the
+                        place of an older one of the same name.
+            serde:      The :class:`~daffi.SerdeFormat` of every call that does
+                        not name its own.  When omitted, calls use MSGPACK and
+                        streams OPAQUE.
+        """
+        self.serde = _coerce_serde(serde)
+        super().__init__(name=client_name or self.client_name)
+        self.client_name = self.name
+
+    async def connect(
+        self,
+        transport: Transport,
+        *,
+        auth_token: str | None = None,
+        runtime: Runtime | str | None = None,
+    ) -> AsyncClientConnection:
+        """Connect to the Router or stand-alone Service at *transport*.
+
+        Args:
+            transport:  The server's address.  Set ``tls=True`` (and ``ca``) on
+                        a :class:`~daffi.TCPTransport` to authenticate it.
+            auth_token: Shared secret the server expects, if it has one.
+            runtime:    Native runtime of the process, see :class:`Runtime`.
+
+        Raises:
+            RuntimeError: If the client is already connected.
+            InitializationError: If the connection fails.
+        """
+        if self._conn_num is not None:
+            raise RuntimeError("Client is already connected")
+        if not isinstance(transport, (TCPTransport, UnixTransport)):
+            raise InitializationError(
+                "transport must be a TCPTransport or UnixTransport"
+            )
+        self._configure(transport, runtime, auth_token)
+        await self._open_connection()
+        return AsyncClientConnection(self)
+
+    async def join(self) -> None:
+        """Block until stopped; attempt one reconnect on a background disconnect.
+
+        On success returns normally — call :meth:`join` again to keep
+        blocking.  On failure re-raises the original disconnect error.
+        """
+        self._joining = True
+        try:
+            if not self._disconnected:
+                await self._wait_stopped()
+        finally:
+            self._joining = False
+
+        if self._disconnected:
+            err = self._connection_error
+            self.logger.info(
+                "Connection lost while joining; attempting one reconnect..."
+            )
+            if await self._try_reconnect():
+                return
+            if err is not None:
+                raise err
+            return
+
+        if self._connection_error is not None:
+            raise self._connection_error
+
+    async def stop(self, *_, **__) -> None:
+        """Stop the client and destroy its native connection.
+
+        Idempotent and safe to call from multiple coroutines concurrently.
+        """
+        await self._close_connection()

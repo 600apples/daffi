@@ -47,12 +47,17 @@ from daffi._bindings import (
     expire_message,
     set_response_fd,
     get_available_members,
+    invalidate_members,
     missing_members,
     MessageFlag,
 )
 from daffi._rpc_proxy import (
-    METADATA_SEPARATOR,
-    _Receivers,
+    SERVICES_POLL_S,
+    Turns,
+    _full_name,
+    missing_services,
+    nodes_offering,
+    service_prefix,
     coerce_timeout,
     system_exception_handler,
     RpcResult,
@@ -293,8 +298,8 @@ class AsyncRpcResult:
         if isinstance(res, BaseException):
             raise res
         if isinstance(res, str):
-            app_name = self.proxy.conn.client.app_name if self.proxy else None
-            raise connection_lost_error(res == "evicted", app_name)
+            name = self.proxy.conn.client.name if self.proxy else None
+            raise connection_lost_error(res == "evicted", name)
         return unpack_response(res, self.serde)
 
     def _check_receivers(self) -> None:
@@ -334,8 +339,7 @@ class _AsyncBoundRpc:
 
     def __str__(self) -> str:
         req_name = "rpc call" if self._proxy.return_result else "rpc_nowait"
-        to_receiver = f" to {self._proxy.receiver}" if self._proxy.receiver else ""
-        return f"{req_name}{to_receiver}(fn: {self._func_name!r})"
+        return f"{req_name}(fn: {self._func_name!r})"
 
     __repr__ = __str__
 
@@ -361,7 +365,7 @@ class AsyncRpcProxy:
     mutated after construction, so the same instance can be shared safely
     across any number of concurrent coroutines::
 
-        proxy = conn.rpc(timeout=5)
+        proxy = conn.rpc("calc", timeout=5)
         # All three coroutines are safe to gather — no shared mutable state:
         results = await asyncio.gather(
             proxy.echo("a"),
@@ -373,24 +377,21 @@ class AsyncRpcProxy:
     def __init__(
         self,
         conn: "AsyncClientConnection",
+        service_name: str,
         timeout: Union[int, None],
-        receiver: Union[str, List[str], None],
         serde: SerdeFormat,
         return_result: bool,
         logger: logging.Logger,
     ):
         self.conn = conn
+        self._prefix = service_prefix(service_name)
         self.timeout = coerce_timeout(timeout)
-        self._to = _Receivers(receiver)
-        self.receiver = str(self._to)
         self.serde = serde
         self.return_result = return_result
         self.logger = logger
 
     def __str__(self) -> str:
-        req_name = "rpc call" if self.return_result else "rpc_nowait"
-        to_receiver = f" to {self.receiver}" if self.receiver else ""
-        return f"{req_name}{to_receiver}"
+        return "rpc call" if self.return_result else "rpc_nowait"
 
     __repr__ = __str__
 
@@ -398,7 +399,7 @@ class AsyncRpcProxy:
         # Return a new immutable callable that closes over `item` by value.
         # The proxy itself is NOT mutated — concurrent coroutines that hold a
         # reference to this proxy are completely isolated from each other.
-        return _AsyncBoundRpc(self, item)
+        return _AsyncBoundRpc(self, _full_name(self._prefix, item))
 
     async def _process_rpc(self, func_name: str, *args, **kwargs):
         conn_num = self.conn.client._conn_num
@@ -409,7 +410,9 @@ class AsyncRpcProxy:
         ):
             uuid, ts, found_receiver = await _offload(
                 self.conn.client,
-                self._to.send,
+                self.conn._turns.send,
+                conn_num,
+                func_name,
                 lambda receiver: send_message_from_client(
                     data=data,
                     flag=MessageFlag.REQUEST,
@@ -451,7 +454,9 @@ class AsyncRpcProxy:
         ):
             uuid, ts, found_receiver = await _offload(
                 self.conn.client,
-                self._to.send,
+                self.conn._turns.send,
+                conn_num,
+                func_name,
                 lambda receiver: send_message_from_client(
                     data=payload,
                     flag=MessageFlag.REQUEST,
@@ -473,7 +478,7 @@ class AsyncRpcProxy:
 
     @classmethod
     def _process_client_handshake(
-        cls, conn_num: int, names: "list[str] | None" = None
+        cls, conn_num: int, names: "list[str]"
     ) -> dict:
         """Sync handshake — delegates to the sync ``RpcProxy`` implementation.
 
@@ -505,7 +510,7 @@ class _AsyncBoundBroadcast:
         self._func_name = func_name
 
     def __str__(self) -> str:
-        kind = "cast" if self._proxy.return_result else "cast_nowait"
+        kind = "broadcast" if self._proxy.return_result else "broadcast_nowait"
         return f"{kind}(fn: {self._func_name!r})"
 
     __repr__ = __str__
@@ -513,8 +518,8 @@ class _AsyncBoundBroadcast:
     async def __call__(self, *args, **kwargs):
         await self._proxy.conn._ensure_connected()
         if self._proxy.return_result:
-            return await self._proxy._process_call_all(self._func_name, *args, **kwargs)
-        await self._proxy._process_cast_all(self._func_name, *args, **kwargs)
+            return await self._proxy._process_broadcast(self._func_name, *args, **kwargs)
+        await self._proxy._process_broadcast_nowait(self._func_name, *args, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -533,48 +538,36 @@ class AsyncBroadcastProxy:
     def __init__(
         self,
         conn: "AsyncClientConnection",
+        service_name: str,
         timeout: Union[int, None],
-        receiver: Union[str, List[str], None],
         serde: SerdeFormat,
         return_result: bool,
         logger: logging.Logger,
     ):
         self.conn = conn
+        self._prefix = service_prefix(service_name)
         self.timeout = coerce_timeout(timeout)
         self.serde = serde
         self.return_result = return_result
         self.logger = logger
-        if receiver is None:
-            self._explicit_receivers: Optional[List[str]] = None
-        elif isinstance(receiver, str):
-            self._explicit_receivers = [receiver]
-        else:
-            self._explicit_receivers = list(receiver)
 
     def __getattr__(self, item: str) -> "_AsyncBoundBroadcast":
-        return _AsyncBoundBroadcast(self, item)
+        return _AsyncBoundBroadcast(self, _full_name(self._prefix, item))
 
     def _resolve_receivers(self, conn_num: int, func_name: str) -> List[str]:
-        if self._explicit_receivers is not None:
-            return self._explicit_receivers
-        self_name = self.conn.client.app_name
-        result = []
-        for m in get_available_members(conn_num):
-            name: str = m.get("name", "")
-            if name == self_name:
-                continue
-            if func_name in (m.get("methods") or []):
-                result.append(name)
-        return result
+        """Every running copy of the service that offers *func_name*."""
+        # A node can change its methods without an event that drops the cache.
+        invalidate_members(conn_num)
+        return nodes_offering(conn_num, func_name, self.conn.client.name)
 
-    async def _process_call_all(self, func_name: str, *args, **kwargs) -> dict:
+    async def _process_broadcast(self, func_name: str, *args, **kwargs) -> dict:
         conn_num = self.conn.client._conn_num
         data, is_bytes = Serializer.serialize(self.serde, *args, **kwargs)
         receivers = self._resolve_receivers(conn_num, func_name)
         if not receivers:
             available = [m["name"] for m in get_available_members(conn_num)]
             raise TransmissionFailure(
-                f"No receivers found for call_all(fn={func_name!r})."
+                f"No receivers found for broadcast(fn={func_name!r})."
                 + (f"\nAvailable peers: {available}" if available else "")
             )
         pending: dict[str, AsyncRpcResult] = {}
@@ -584,7 +577,7 @@ class AsyncBroadcastProxy:
                 await _offload(
                     self.conn.client,
                     lambda: self._send_each(
-                        "call_all",
+                        "broadcast",
                         receivers,
                         sent,
                         data,
@@ -608,7 +601,7 @@ class AsyncBroadcastProxy:
             for receiver_name, _, _, found in sent:
                 if not found:
                     self.logger.warning(
-                        f"call_all: receiver {receiver_name!r} not reachable, skipping."
+                        f"broadcast: receiver {receiver_name!r} not reachable, skipping."
                     )
 
             async def _take(name: str, rpc_result: AsyncRpcResult):
@@ -630,20 +623,20 @@ class AsyncBroadcastProxy:
             for rpc_result in pending.values():
                 expire_message(rpc_result.uuid, conn_num)
 
-    async def _process_cast_all(self, func_name: str, *args, **kwargs) -> None:
+    async def _process_broadcast_nowait(self, func_name: str, *args, **kwargs) -> None:
         conn_num = self.conn.client._conn_num
         data, is_bytes = Serializer.serialize(self.serde, *args, **kwargs)
         receivers = self._resolve_receivers(conn_num, func_name)
         if not receivers:
             available = [m["name"] for m in get_available_members(conn_num)]
             raise TransmissionFailure(
-                f"No receivers found for cast_all(fn={func_name!r})."
+                f"No receivers found for broadcast_nowait(fn={func_name!r})."
                 + (f"\nAvailable peers: {available}" if available else "")
             )
         await _offload(
             self.conn.client,
             lambda: self._send_each(
-                "cast_all", receivers, [], data, is_bytes, func_name, False, conn_num
+                "broadcast_nowait", receivers, [], data, is_bytes, func_name, False, conn_num
             ),
         )
 
@@ -698,46 +691,53 @@ class _AsyncStreamBase:
     def __init__(
         self,
         conn: "AsyncClientConnection",
-        receiver: Union[str, None],
+        service_name: str,
         serde: SerdeFormat,
         timeout: Union[int, None],
         logger: logging.Logger,
     ):
         self.conn = conn
-        self.receiver = receiver or ""
+        self._prefix = service_prefix(service_name)
         self.serde = serde
         self.timeout = coerce_timeout(timeout)
         self.logger = logger
-        self._receiver = {receiver} if receiver else set()
 
     def __str__(self) -> str:
-        return f"{self.__class__.__name__}(receiver: {self.receiver!r})"
+        return self.__class__.__name__
 
     __repr__ = __str__
 
     def __getattr__(self, item: str) -> "_AsyncBoundStream":
-        return _AsyncBoundStream(self, item)
+        return _AsyncBoundStream(self, _full_name(self._prefix, item))
 
     async def _send_chunk(
-        self, func_name: str, conn_num: int, chunk, return_result: bool
+        self, func_name: str, conn_num: int, node: str, chunk, return_result: bool
     ) -> Tuple[int, int, str]:
+        """See :meth:`daffi._rpc_proxy._StreamBase._send_chunk`."""
         label = f"{self.__class__.__name__}(fn: {func_name!r})"
         data, is_bytes = Serializer.serialize(self.serde, chunk)
         with system_exception_handler(
             f"Unable to stream to {label}: {{}}", TransmissionFailure, conn_num
         ):
-            uuid, ts, found_receiver = await _offload(
-                self.conn.client,
-                lambda: send_message_from_client(
+
+            def send(receiver: str) -> tuple:
+                return send_message_from_client(
                     data=data,
                     flag=MessageFlag.REQUEST,
                     serde=self.serde,
-                    receiver=self.receiver,
+                    receiver=receiver,
                     func_name=func_name,
                     return_result=return_result,
                     conn_num=conn_num,
                     is_bytes=is_bytes,
-                ),
+                )
+
+            uuid, ts, found_receiver = await (
+                _offload(self.conn.client, send, node)
+                if node
+                else _offload(
+                    self.conn.client, self.conn._turns.send, conn_num, func_name, send
+                )
             )
         if not found_receiver:
             members = (
@@ -746,8 +746,6 @@ class _AsyncStreamBase:
                 else f"\nAvailable receivers: {_m}"
             )
             raise TransmissionFailure(f"No receiver found for {label}." + members)
-        elif missing := self._receiver - set(found_receiver.split(METADATA_SEPARATOR)):
-            self.logger.warning(f"Receiver(s) {missing} seem to be offline.")
         return uuid, ts, found_receiver
 
 
@@ -765,10 +763,7 @@ class _AsyncBoundStream:
         self._func_name = func_name
 
     def __str__(self) -> str:
-        return (
-            f"{self._proxy.__class__.__name__}(fn: {self._func_name!r},"
-            f" receiver: {self._proxy.receiver!r})"
-        )
+        return f"{self._proxy.__class__.__name__}(fn: {self._func_name!r})"
 
     __repr__ = __str__
 
@@ -779,11 +774,11 @@ class _AsyncBoundStream:
 class AsyncStreamProxy(_AsyncStreamBase):
     """Async backpressure stream — waits for ack before sending next chunk::
 
-    await conn.stream().receive_chunk(data_source())
+    await conn.stream("calc").receive_chunk(data_source())
     """
 
     def __getattr__(self, item: str) -> "_AsyncBoundStreamBlocking":
-        return _AsyncBoundStreamBlocking(self, item)
+        return _AsyncBoundStreamBlocking(self, _full_name(self._prefix, item))
 
 
 class _AsyncBoundStreamBlocking(_AsyncBoundStream):
@@ -792,16 +787,17 @@ class _AsyncBoundStreamBlocking(_AsyncBoundStream):
     async def __call__(self, gen) -> None:  # type: ignore[override]
         await self._proxy.conn._ensure_connected()
         conn_num = self._proxy.conn.client._conn_num
+        node = ""  # Chosen by the first chunk; the others follow it.
         async for chunk in _aiter_chunks(gen):
-            uuid, ts, _ = await self._proxy._send_chunk(
-                self._func_name, conn_num, chunk, return_result=True
+            uuid, ts, node = await self._proxy._send_chunk(
+                self._func_name, conn_num, node, chunk, return_result=True
             )
             await AsyncRpcResult(
                 conn_num=conn_num,
                 uuid=uuid,
                 ts=ts,
                 timeout=self._proxy.timeout,
-                receivers=self._proxy._receiver or None,
+                receivers={node},
                 proxy=self._proxy,
                 serde=self._proxy.serde,
             ).result()
@@ -810,11 +806,11 @@ class _AsyncBoundStreamBlocking(_AsyncBoundStream):
 class AsyncStreamNowaitProxy(_AsyncStreamBase):
     """Async fire-and-forget stream — sends each chunk without waiting::
 
-    await conn.stream_nowait().receive_chunk(data_source())
+    await conn.stream_nowait("calc").receive_chunk(data_source())
     """
 
     def __getattr__(self, item: str) -> "_AsyncBoundStreamNowait":
-        return _AsyncBoundStreamNowait(self, item)
+        return _AsyncBoundStreamNowait(self, _full_name(self._prefix, item))
 
 
 class _AsyncBoundStreamNowait(_AsyncBoundStream):
@@ -823,9 +819,10 @@ class _AsyncBoundStreamNowait(_AsyncBoundStream):
     async def __call__(self, gen) -> None:  # type: ignore[override]
         await self._proxy.conn._ensure_connected()
         conn_num = self._proxy.conn.client._conn_num
+        node = ""  # Chosen by the first chunk; the others follow it.
         async for chunk in _aiter_chunks(gen):
-            await self._proxy._send_chunk(
-                self._func_name, conn_num, chunk, return_result=False
+            _, _, node = await self._proxy._send_chunk(
+                self._func_name, conn_num, node, chunk, return_result=False
             )
 
 
@@ -835,21 +832,24 @@ class _AsyncBoundStreamNowait(_AsyncBoundStream):
 
 
 class AsyncClientConnection:
-    """Async proxy returned by :meth:`~daffi.aio.app.AsyncClient.connect`.
+    """What :meth:`~daffi.aio.AsyncClient.connect` returns.
 
-    Mirrors :class:`~daffi._rpc_proxy.ClientConnection` but every call style
-    returns a coroutine::
+    Every call names the service first, then the method::
 
-        result = await conn.rpc(timeout=5).multiply(6, 7)
-        await conn.rpc_nowait().log_event(payload)
-        results = await conn.cast().multiply(6, 7)   # {worker: result}
-        await conn.cast_nowait().invalidate_cache(key)
-        await conn.stream().receive_chunk(data_source())
-        await conn.stream_nowait().receive_chunk(data_source())
+        user = await conn.rpc("users", timeout=5).get_user(1)
+        counts = await conn.broadcast("users").get_count()
+
+    * :meth:`rpc`, :meth:`rpc_nowait`: one running copy of the service, in turn
+    * :meth:`broadcast`, :meth:`broadcast_nowait`: every running copy of it
+    * :meth:`stream`, :meth:`stream_nowait`: a generator, to one copy
+
+    Calls raise :class:`~daffi.exceptions.TransmissionFailure` if no node
+    offers the method.  :meth:`bind` saves repeating the service name.
     """
 
     def __init__(self, client: "AsyncClient") -> None:
         self.client = client
+        self._turns = Turns(client)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -893,136 +893,201 @@ class AsyncClientConnection:
         """
         return self.client.on_member_removed(handler)
 
-    # ------------------------------------------------------------------
-    # Primary API
-    # ------------------------------------------------------------------
-
     def rpc(
         self,
-        timeout: Union[int, None] = None,
-        receiver: Union[str, List[str], None] = None,
-        serde: SerdeFormat = SerdeFormat.DEFAULT,
+        service_name: str,
+        *,
+        timeout: Union[float, None] = None,
+        serde: Optional[SerdeFormat] = None,
     ) -> AsyncRpcProxy:
-        """Configure a blocking call and return an async proxy.
+        """Call one running copy of a service and return the result::
 
-        Example::
+            await conn.rpc("users", timeout=5).get_user(1)
 
-            result = await conn.rpc(timeout=5).add(1, 2)
+        If several copies run, they take turns (round-robin).
+
+        Args:
+            service_name: The service to call.
+            timeout:      Seconds to wait for the result.  ``None`` waits forever.
+            serde:        Serialisation format.  Defaults to the client's ``serde=``,
+                          else MSGPACK.
         """
         return AsyncRpcProxy(
             conn=self,
+            service_name=service_name,
             timeout=timeout,
-            receiver=receiver,
-            serde=serde,
+            serde=self._serde(serde, SerdeFormat.DEFAULT),
             return_result=True,
             logger=self.client.logger,
         )
 
     def rpc_nowait(
         self,
-        receiver: Union[str, List[str], None] = None,
-        serde: SerdeFormat = SerdeFormat.DEFAULT,
+        service_name: str,
+        *,
+        serde: Optional[SerdeFormat] = None,
     ) -> AsyncRpcProxy:
-        """Configure a fire-and-forget call and return an async proxy.
+        """Like :meth:`rpc`, but do not wait and return nothing::
 
-        Example::
+            await conn.rpc_nowait("users").log_visit(1)
 
-            await conn.rpc_nowait().log_event(payload)
+        Args:
+            service_name: The service to call.
+            serde:        Serialisation format.  Defaults to the client's ``serde=``,
+                          else MSGPACK.
         """
         return AsyncRpcProxy(
             conn=self,
+            service_name=service_name,
             timeout=None,
-            receiver=receiver,
-            serde=serde,
+            serde=self._serde(serde, SerdeFormat.DEFAULT),
             return_result=False,
             logger=self.client.logger,
         )
 
-    def cast(
+    def broadcast(
         self,
-        timeout: Union[int, None] = None,
-        receiver: Union[str, List[str], None] = None,
-        serde: SerdeFormat = SerdeFormat.DEFAULT,
+        service_name: str,
+        *,
+        timeout: Union[float, None] = None,
+        serde: Optional[SerdeFormat] = None,
     ) -> AsyncBroadcastProxy:
-        """Broadcast to all matching workers; collect ``{name: result}`` dict.
+        """Call every running copy of one service::
 
-        Example::
+            await conn.broadcast("users", timeout=5).get_count()
+            # {"myhost-0x3f9a": 3, "myhost-0x81c2": 5}
 
-            results = await conn.cast().add(1, 2)
+        Other services are never called, even if they have a method of the
+        same name.  The keys are generated ids of the copies.  If a copy
+        fails, its value is the exception.
+
+        Args:
+            service_name: The service to call.
+            timeout:      Seconds to wait for each copy.  ``None`` waits forever.
+            serde:        Serialisation format.  Defaults to the client's ``serde=``,
+                          else MSGPACK.
         """
         return AsyncBroadcastProxy(
             conn=self,
+            service_name=service_name,
             timeout=timeout,
-            receiver=receiver,
-            serde=serde,
+            serde=self._serde(serde, SerdeFormat.DEFAULT),
             return_result=True,
             logger=self.client.logger,
         )
 
-    def cast_nowait(
+    def broadcast_nowait(
         self,
-        receiver: Union[str, List[str], None] = None,
-        serde: SerdeFormat = SerdeFormat.DEFAULT,
+        service_name: str,
+        *,
+        serde: Optional[SerdeFormat] = None,
     ) -> AsyncBroadcastProxy:
-        """Fire-and-forget broadcast to all matching workers."""
+        """Like :meth:`broadcast`, but do not wait and return nothing::
+
+            await conn.broadcast_nowait("users").clear_cache()
+
+        Args:
+            service_name: The service to call.
+            serde:        Serialisation format.  Defaults to the client's ``serde=``,
+                          else MSGPACK.
+        """
         return AsyncBroadcastProxy(
             conn=self,
+            service_name=service_name,
             timeout=None,
-            receiver=receiver,
-            serde=serde,
+            serde=self._serde(serde, SerdeFormat.DEFAULT),
             return_result=False,
             logger=self.client.logger,
         )
 
     def stream(
         self,
-        receiver: Union[str, None] = None,
-        serde: SerdeFormat = SerdeFormat.OPAQUE,
-        timeout: Union[int, None] = None,
+        service_name: str,
+        *,
+        timeout: Union[float, None] = None,
+        serde: Optional[SerdeFormat] = None,
     ) -> AsyncStreamProxy:
-        """Stream a generator with per-chunk backpressure.
+        """Send a generator chunk by chunk, waiting until each is handled::
 
-        Example::
+            await conn.stream("files").receive_chunk(data_source())
 
-            await conn.stream().receive_chunk(data_source())
+        All chunks go to the same copy of the service; streams take turns
+        between copies.
+
+        Args:
+            service_name: The service to call.
+            timeout:      Seconds to wait for each chunk.  ``None`` waits forever.
+            serde:        Serialisation format.  Defaults to the client's ``serde=``,
+                          else OPAQUE.
         """
         return AsyncStreamProxy(
             conn=self,
-            receiver=receiver,
-            serde=serde,
+            service_name=service_name,
             timeout=timeout,
+            serde=self._serde(serde, SerdeFormat.OPAQUE),
             logger=self.client.logger,
         )
 
     def stream_nowait(
         self,
-        receiver: Union[str, None] = None,
-        serde: SerdeFormat = SerdeFormat.OPAQUE,
+        service_name: str,
+        *,
+        serde: Optional[SerdeFormat] = None,
     ) -> AsyncStreamNowaitProxy:
-        """Fire-and-forget generator stream (no backpressure)."""
+        """Like :meth:`stream`, but do not wait for the chunks to be handled.
+        They pile up if they are sent faster than that::
+
+            await conn.stream_nowait("files").receive_chunk(data_source())
+
+        Args:
+            service_name: The service to call.
+            serde:        Serialisation format.  Defaults to the client's ``serde=``,
+                          else OPAQUE.
+        """
         return AsyncStreamNowaitProxy(
             conn=self,
-            receiver=receiver,
-            serde=serde,
+            service_name=service_name,
             timeout=None,
+            serde=self._serde(serde, SerdeFormat.OPAQUE),
             logger=self.client.logger,
         )
 
-    async def wait_for_members(
+    def bind(self, service_name: str) -> "AsyncBindedConnection":
+        """The same calls, without repeating the service name::
+
+            users = conn.bind("users")
+            await users.rpc(timeout=5).get_user(1)
+            await users.broadcast().get_count()
+        """
+        return AsyncBindedConnection(self, service_name)
+
+    def _serde(
+        self, given: Optional[SerdeFormat], default: SerdeFormat
+    ) -> SerdeFormat:
+        for serde in (given, self.client.serde):
+            if serde is not None:
+                return serde
+        return default
+
+    async def wait_for_services(
         self,
-        *members: str,
+        *services: str,
         timeout: Union[float, None] = None,
     ) -> None:
-        """Async-block until all requested peers appear in the network.
+        """Wait until every named service is offered by a connected node.
 
-        Returns as soon as every named peer is present, waking on
-        ``on_member_added`` / ``CONNECTED``.
+        Args:
+            *services: Service names to wait for.
+            timeout:   Maximum seconds to wait.  ``None`` waits forever.
+
+        Raises:
+            TimeoutError: If a service is still missing after *timeout*.
 
         Example::
 
-            await conn.wait_for_members("worker-1", "worker-2", timeout=30)
+            await conn.wait_for_services("users", "orders", timeout=30)
         """
-        if not members:
+        if not services:
             return
         client = self.client
         if client._disconnected or client._conn_num is None:
@@ -1030,14 +1095,13 @@ class AsyncClientConnection:
             if err is not None:
                 raise err
             raise Disconnected("Client is not connected.")
-        needed = set(members)
+        needed = set(services)
         loop = asyncio.get_running_loop()
         wake = asyncio.Event()
 
         def _on_join(name: str) -> None:
             # Sync or executor-run handlers must schedule onto the waiter's loop.
-            if name in needed:
-                loop.call_soon_threadsafe(wake.set)
+            loop.call_soon_threadsafe(wake.set)
 
         handlers = client._on_member_added_handlers
         handlers.append(_on_join)
@@ -1049,10 +1113,10 @@ class AsyncClientConnection:
                     if err is not None:
                         raise err
                     raise Disconnected(
-                        "Client disconnected while waiting for members."
+                        "Client disconnected while waiting for services."
                     )
-                current = {m["name"] for m in get_available_members(client._conn_num)}
-                if needed.issubset(current):
+                missing = missing_services(client._conn_num, needed)
+                if not missing:
                     return
                 remaining = (
                     None
@@ -1061,19 +1125,63 @@ class AsyncClientConnection:
                 )
                 if remaining is not None and remaining <= 0:
                     raise TimeoutError(
-                        f"Timed out after {timeout}s waiting for members: "
-                        f"{needed - current}"
+                        f"Timed out after {timeout}s waiting for services: "
+                        f"{missing}"
                     )
-                if remaining is None:
-                    await wake.wait()
-                else:
-                    try:
-                        await asyncio.wait_for(wake.wait(), timeout=remaining)
-                    except asyncio.TimeoutError:
-                        pass
+                pause = min(SERVICES_POLL_S, remaining or SERVICES_POLL_S)
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=pause)
+                except asyncio.TimeoutError:
+                    pass
                 wake.clear()
         finally:
             try:
                 handlers.remove(_on_join)
             except ValueError:
                 pass
+
+
+class AsyncBindedConnection:
+    """A connection bound to one service, see :meth:`AsyncClientConnection.bind`."""
+
+    def __init__(self, conn: "AsyncClientConnection", service_name: str) -> None:
+        service_prefix(service_name)  # Refuses an unusable name here.
+        self._conn = conn
+        self.service_name = service_name
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.service_name!r})"
+
+    def rpc(
+        self, *, timeout: Union[float, None] = None, serde: Optional[SerdeFormat] = None
+    ) -> AsyncRpcProxy:
+        """See :meth:`AsyncClientConnection.rpc`."""
+        return self._conn.rpc(self.service_name, timeout=timeout, serde=serde)
+
+    def rpc_nowait(self, *, serde: Optional[SerdeFormat] = None) -> AsyncRpcProxy:
+        """See :meth:`AsyncClientConnection.rpc_nowait`."""
+        return self._conn.rpc_nowait(self.service_name, serde=serde)
+
+    def broadcast(
+        self, *, timeout: Union[float, None] = None, serde: Optional[SerdeFormat] = None
+    ) -> AsyncBroadcastProxy:
+        """See :meth:`AsyncClientConnection.broadcast`."""
+        return self._conn.broadcast(self.service_name, timeout=timeout, serde=serde)
+
+    def broadcast_nowait(
+        self, *, serde: Optional[SerdeFormat] = None
+    ) -> AsyncBroadcastProxy:
+        """See :meth:`AsyncClientConnection.broadcast_nowait`."""
+        return self._conn.broadcast_nowait(self.service_name, serde=serde)
+
+    def stream(
+        self, *, timeout: Union[float, None] = None, serde: Optional[SerdeFormat] = None
+    ) -> AsyncStreamProxy:
+        """See :meth:`AsyncClientConnection.stream`."""
+        return self._conn.stream(self.service_name, timeout=timeout, serde=serde)
+
+    def stream_nowait(
+        self, *, serde: Optional[SerdeFormat] = None
+    ) -> AsyncStreamNowaitProxy:
+        """See :meth:`AsyncClientConnection.stream_nowait`."""
+        return self._conn.stream_nowait(self.service_name, serde=serde)

@@ -74,23 +74,23 @@ def certs(tmp_path_factory):
 
 def _tls_service(runtime: str, port: int, cert: str, key: str) -> None:
     silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service("tls-service")
+
+    @svc.callback
     def echo(payload):
         return payload
 
-    @callback
+    @svc.callback
     def add(a: int, b: int) -> int:
         return a + b
 
-    svc = Service(
-        app_name="tls-service",
+    svc.start(
+        TCPTransport(HOST, port, tls=True, cert=cert, key=key),
         workers=4,
-        transport=TCPTransport(HOST, port, tls=True, cert=cert, key=key),
         runtime=runtime,
     )
-    svc.start()
     svc.join()
 
 
@@ -99,11 +99,7 @@ def _tls_service_without_cert(runtime: str, port: int, q) -> None:
     from daffi import Service, TCPTransport
 
     try:
-        Service(
-            app_name="tls-nocert",
-            transport=TCPTransport(HOST, port, tls=True),
-            runtime=runtime,
-        ).start()
+        Service("tls-nocert").start(TCPTransport(HOST, port, tls=True), runtime=runtime)
         q.put("started")
     except BaseException as exc:  # noqa: BLE001
         q.put(f"error:{type(exc).__name__}")
@@ -129,12 +125,10 @@ def tls_service(free_port, certs):
 def _connect(port, ca, name="tls-client"):
     from daffi import Client, TCPTransport
 
-    client = Client(
-        app_name=name,
-        transport=TCPTransport(HOST, port, tls=True, ca=ca),
-        runtime=active_runtime(),
+    client = Client(client_name=name)
+    conn = client.connect(
+        TCPTransport(HOST, port, tls=True, ca=ca), runtime=active_runtime()
     )
-    conn = client.connect()
     return client, conn
 
 
@@ -145,8 +139,8 @@ def test_tls_round_trip(tls_service):
     _, port, ca = tls_service
     client, conn = _connect(port, ca)
     try:
-        conn.wait_for_members("tls-service", timeout=15)
-        rpc = conn.rpc(timeout=TIMEOUT)
+        conn.wait_for_services("tls-service", timeout=15)
+        rpc = conn.rpc("tls-service", timeout=TIMEOUT)
         assert rpc.add(20, 22) == 42
         assert rpc.echo("héllo") == "héllo"
     finally:
@@ -161,13 +155,9 @@ def test_tls_without_ca_checks_the_system_trust_store(tls_service):
     from daffi.exceptions import InitializationError
 
     _, port, _ = tls_service
-    client = Client(
-        app_name="tls-no-ca",
-        transport=TCPTransport(HOST, port, tls=True),
-        runtime=active_runtime(),
-    )
+    client = Client()
     with pytest.raises(InitializationError):
-        client.connect()
+        client.connect(TCPTransport(HOST, port, tls=True), runtime=active_runtime())
     client.stop()
 
 
@@ -175,15 +165,13 @@ def test_tls_verify_false_accepts_any_certificate(tls_service):
     from daffi import Client, TCPTransport
 
     _, port, _ = tls_service
-    client = Client(
-        app_name="tls-unverified",
-        transport=TCPTransport(HOST, port, tls=True, verify=False),
-        runtime=active_runtime(),
+    client = Client()
+    conn = client.connect(
+        TCPTransport(HOST, port, tls=True, verify=False), runtime=active_runtime()
     )
-    conn = client.connect()
     try:
-        conn.wait_for_members("tls-service", timeout=15)
-        assert conn.rpc(timeout=TIMEOUT).add(2, 3) == 5
+        conn.wait_for_services("tls-service", timeout=15)
+        assert conn.rpc("tls-service", timeout=TIMEOUT).add(2, 3) == 5
     finally:
         client.stop()
 
@@ -193,9 +181,9 @@ def test_tls_large_payload(tls_service):
     _, port, ca = tls_service
     client, conn = _connect(port, ca)
     try:
-        conn.wait_for_members("tls-service", timeout=15)
+        conn.wait_for_services("tls-service", timeout=15)
         blob = b"x" * (4 * 1024 * 1024)
-        assert conn.rpc(timeout=TIMEOUT).echo(blob) == blob
+        assert conn.rpc("tls-service", timeout=TIMEOUT).echo(blob) == blob
     finally:
         client.stop()
 
@@ -206,8 +194,8 @@ def test_tls_concurrent_calls_share_one_session(tls_service):
     _, port, ca = tls_service
     client, conn = _connect(port, ca)
     try:
-        conn.wait_for_members("tls-service", timeout=15)
-        rpc = conn.rpc(timeout=TIMEOUT)
+        conn.wait_for_services("tls-service", timeout=15)
+        rpc = conn.rpc("tls-service", timeout=TIMEOUT)
 
         def work(i):
             return [rpc.add(i, j) for j in range(40)] == [i + j for j in range(40)]
@@ -223,30 +211,34 @@ def test_tls_many_clients_connect_and_leave(tls_service):
     for i in range(10):
         client, conn = _connect(port, ca, name=f"tls-churn-{i}")
         try:
-            conn.wait_for_members("tls-service", timeout=15)
+            conn.wait_for_services("tls-service", timeout=15)
         finally:
             client.stop()
     client, conn = _connect(port, ca)
     try:
-        conn.wait_for_members("tls-service", timeout=15)
-        assert conn.rpc(timeout=TIMEOUT).add(1, 2) == 3
+        conn.wait_for_services("tls-service", timeout=15)
+        assert conn.rpc("tls-service", timeout=TIMEOUT).add(1, 2) == 3
     finally:
         client.stop()
 
 
 def test_client_rejects_untrusted_certificate(tls_service, certs):
+    from daffi.exceptions import InitializationError
+
     _, port, _ = tls_service
     other_ca = certs["other"][0]
-    with pytest.raises(Exception):
+    with pytest.raises(InitializationError):
         client, conn = _connect(port, other_ca, name="tls-untrusted")
         client.stop()
 
 
 def test_client_rejects_certificate_for_other_host(free_port, certs):
+    from daffi.exceptions import InitializationError
+
     cert, key = certs["wrong_host"]
     proc = _start(free_port, cert, key)
     try:
-        with pytest.raises(Exception):
+        with pytest.raises(InitializationError):
             client, conn = _connect(free_port, cert, name="tls-wronghost")
             client.stop()
     finally:
@@ -277,8 +269,8 @@ def test_plaintext_and_garbage_do_not_hurt_tls_server(tls_service):
         t0 = time.monotonic()
         client, conn = _connect(port, ca, name="tls-behind-silent")
         try:
-            conn.wait_for_members("tls-service", timeout=15)
-            assert conn.rpc(timeout=TIMEOUT).add(2, 2) == 4
+            conn.wait_for_services("tls-service", timeout=15)
+            assert conn.rpc("tls-service", timeout=TIMEOUT).add(2, 2) == 4
         finally:
             client.stop()
         assert time.monotonic() - t0 < 12
@@ -314,8 +306,8 @@ def test_peer_silent_after_tls_handshake_is_dropped(tls_service):
 
     client, conn = _connect(port, ca, name="tls-after-silent")
     try:
-        conn.wait_for_members("tls-service", timeout=15)
-        assert conn.rpc(timeout=TIMEOUT).add(3, 4) == 7
+        conn.wait_for_services("tls-service", timeout=15)
+        assert conn.rpc("tls-service", timeout=TIMEOUT).add(3, 4) == 7
     finally:
         client.stop()
     assert proc.is_alive()
@@ -333,24 +325,24 @@ def test_server_tls_without_certificate_is_an_error(free_port):
         result = q.get(timeout=30)
     finally:
         quiet_kill(proc)
-    assert result.startswith("error:"), result
+    assert result == "error:InitializationError"
 
 
 def _tls_service_pem(runtime: str, port: int, cert_pem: str, key_pem: str) -> None:
     silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service("tls-pem-service")
+
+    @svc.callback
     def add(a: int, b: int) -> int:
         return a + b
 
-    svc = Service(
-        app_name="tls-pem-service",
+    svc.start(
+        TCPTransport(HOST, port, tls=True, cert=cert_pem, key=key_pem),
         workers=2,
-        transport=TCPTransport(HOST, port, tls=True, cert=cert_pem, key=key_pem),
         runtime=runtime,
     )
-    svc.start()
     svc.join()
 
 
@@ -370,8 +362,8 @@ def test_tls_from_pem_material(free_port, certs):
         wait_for_port(free_port)
         client, conn = _connect(free_port, cert_pem, name="tls-pem-client")
         try:
-            conn.wait_for_members("tls-pem-service", timeout=15)
-            assert conn.rpc(timeout=TIMEOUT).add(3, 4) == 7
+            conn.wait_for_services("tls-pem-service", timeout=15)
+            assert conn.rpc("tls-pem-service", timeout=TIMEOUT).add(3, 4) == 7
         finally:
             client.stop()
     finally:
@@ -380,24 +372,19 @@ def test_tls_from_pem_material(free_port, certs):
 
 def _tls_unix_service(runtime: str, path: str, cert_pem: str, key_pem: str) -> None:
     silence_subprocess(runtime)
-    from daffi import Service, callback, UnixTransport
+    from daffi import Service, UnixTransport
 
-    @callback
+    svc = Service("tls-unix-service")
+
+    @svc.callback
     def add(a: int, b: int) -> int:
         return a + b
 
-    svc = Service(
-        app_name="tls-unix-service",
+    svc.start(
+        UnixTransport(path, tls=True, cert=cert_pem, key=key_pem),
         workers=2,
-        transport=UnixTransport(
-            path,
-            tls=True,
-            cert=cert_pem,
-            key=key_pem,
-        ),
         runtime=runtime,
     )
-    svc.start()
     svc.join()
 
 
@@ -430,15 +417,13 @@ def test_tls_unix_socket_with_pem_material(certs):
         while time.monotonic() < deadline and not os.path.exists(path):
             time.sleep(0.05)
         assert os.path.exists(path), path
-        client = Client(
-            app_name="tls-unix-client",
-            transport=UnixTransport(path, tls=True, ca=cert_pem),
-            runtime=active_runtime(),
+        client = Client()
+        conn = client.connect(
+            UnixTransport(path, tls=True, ca=cert_pem), runtime=active_runtime()
         )
-        conn = client.connect()
         try:
-            conn.wait_for_members("tls-unix-service", timeout=15)
-            assert conn.rpc(timeout=TIMEOUT).add(5, 6) == 11
+            conn.wait_for_services("tls-unix-service", timeout=15)
+            assert conn.rpc("tls-unix-service", timeout=TIMEOUT).add(5, 6) == 11
         finally:
             client.stop()
     finally:
@@ -451,27 +436,20 @@ def test_tls_unix_socket_with_pem_material(certs):
 
 def _mtls_service(runtime: str, port: int, cert: str, key: str) -> None:
     silence_subprocess(runtime)
-    from daffi import Service, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    svc = Service("mtls-service")
+
+    @svc.callback
     def add(a: int, b: int) -> int:
         return a + b
 
     # Same self-signed material as identity and as the client-trust CA.
-    svc = Service(
-        app_name="mtls-service",
+    svc.start(
+        TCPTransport(HOST, port, tls=True, cert=cert, key=key, ca=cert),
         workers=2,
-        transport=TCPTransport(
-            HOST,
-            port,
-            tls=True,
-            cert=cert,
-            key=key,
-            ca=cert,
-        ),
         runtime=runtime,
     )
-    svc.start()
     svc.join()
 
 
@@ -489,30 +467,21 @@ def test_mtls_requires_client_certificate(free_port, certs):
     proc.start()
     try:
         wait_for_port(free_port)
-        bare = Client(
-            app_name="mtls-no-client-cert",
-            transport=TCPTransport(HOST, free_port, tls=True, ca=cert),
-            runtime=active_runtime(),
-        )
+        bare = Client()
         with pytest.raises(InitializationError):
-            bare.connect()
+            bare.connect(
+                TCPTransport(HOST, free_port, tls=True, ca=cert),
+                runtime=active_runtime(),
+            )
 
-        ok = Client(
-            app_name="mtls-with-client-cert",
-            transport=TCPTransport(
-                HOST,
-                free_port,
-                tls=True,
-                ca=cert,
-                cert=cert,
-                key=key,
-            ),
+        ok = Client()
+        conn = ok.connect(
+            TCPTransport(HOST, free_port, tls=True, ca=cert, cert=cert, key=key),
             runtime=active_runtime(),
         )
-        conn = ok.connect()
         try:
-            conn.wait_for_members("mtls-service", timeout=15)
-            assert conn.rpc(timeout=TIMEOUT).add(1, 2) == 3
+            conn.wait_for_services("mtls-service", timeout=15)
+            assert conn.rpc("mtls-service", timeout=TIMEOUT).add(1, 2) == 3
         finally:
             ok.stop()
     finally:

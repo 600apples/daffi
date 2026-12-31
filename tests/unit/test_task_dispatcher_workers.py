@@ -1,277 +1,304 @@
 """
-Unit tests for TaskDispatcher / AsyncTaskDispatcher worker-pool sizing.
-
-Regression: workers=N must spawn N pool workers (not N-1).  workers=1 stays
-inline (no pool threads).  The async dispatcher runs up to ``workers``
-requests at once (64 by default) and leaves the rest in the native queue.
+What the sync and async dispatchers do with a queued call: give it to the
+workers of its service, whatever state the others are in, and never run it on
+the poller.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 
 import pytest
 
+from daffi import Service, _workers
+from daffi._bindings import MessageFlag
+from daffi._serialization import SerdeFormat, Serializer
+from daffi._service_base import HostedServices
+from daffi._task_dispatcher import TaskDispatcher, _conn_key, _ConnEntry
+from daffi._wakeup import WakeupFd
+from daffi._workers import WorkerThreads
+from daffi.aio import AsyncService
+from daffi.aio._task_dispatcher import AsyncTaskDispatcher
+from daffi.aio._workers import AsyncWorkers
+
 
 class _Node:
-    def __init__(self, workers: int, conn_num: int, conn_type: str | None = None):
-        self.workers = workers
-        self._conn_num = conn_num
+    """A node on a router, without the network."""
+
+    def __init__(self, hosted) -> None:
+        self._conn_num = 1
         self.server_mode = None
-        self._conn_type = conn_type
+        self.hosted = hosted
+        self.logger = logging.getLogger("test-dispatcher-workers")
+        self.name = "node"
+
+    def _send_executor(self):
+        return None  # The default executor of the loop.
 
 
-def _stop_pools(dispatcher) -> None:
-    for key in list(dispatcher._pools):
-        dispatcher._stop_connection_workers(key)
+def _request(uuid: int, name: str) -> tuple:
+    data, _ = Serializer.serialize(SerdeFormat.JSON)
+    flag = MessageFlag.REQUEST
+    return uuid, data, flag, SerdeFormat.JSON, "caller", "", name, True
 
 
-class TestSyncTaskDispatcherWorkers:
-    def test_workers_n_spawns_n_threads(self):
-        from daffi._task_dispatcher import TaskDispatcher, _conn_key
+class _Queue:
+    """Stands in for the native queue.  An exception in it is raised."""
 
-        n = 7
-        dispatcher = TaskDispatcher()
-        node = _Node(n, 1, conn_type="router")
-        try:
-            dispatcher._start_connection_workers(node)
-            pool = dispatcher._pools[_conn_key(node)]
-            assert len(pool.threads) == n
-            assert all(thread.is_alive() for thread in pool.threads)
-        finally:
-            _stop_pools(dispatcher)
+    def __init__(self, *tasks) -> None:
+        self.tasks = list(tasks)
 
-    def test_workers_1_spawns_no_pool_threads(self):
-        from daffi._task_dispatcher import TaskDispatcher
-
-        dispatcher = TaskDispatcher()
-        dispatcher._start_connection_workers(_Node(1, 1, conn_type="router"))
-        assert dispatcher._pools == {}
-
-    def test_service_client_ignores_workers(self):
-        from daffi._task_dispatcher import TaskDispatcher
-
-        dispatcher = TaskDispatcher()
-        dispatcher._start_connection_workers(_Node(5, 1, conn_type="service"))
-        assert dispatcher._pools == {}
-
-    def test_each_connection_gets_its_own_pool(self):
-        from daffi._task_dispatcher import TaskDispatcher, _conn_key
-
-        dispatcher = TaskDispatcher()
-        first = _Node(2, 1, conn_type="router")
-        second = _Node(3, 2, conn_type="router")
-        try:
-            dispatcher._start_connection_workers(first)
-            dispatcher._start_connection_workers(second)
-            pools = [dispatcher._pools[_conn_key(n)] for n in (first, second)]
-            assert [len(pool.threads) for pool in pools] == [2, 3]
-            assert set(pools[0].threads).isdisjoint(pools[1].threads)
-        finally:
-            _stop_pools(dispatcher)
-
-    def test_a_service_and_a_client_with_one_handle_have_separate_pools(self):
-        """The native layer numbers servers and clients separately."""
-        from daffi._task_dispatcher import TaskDispatcher, _conn_key
-
-        dispatcher = TaskDispatcher()
-        service = _Node(2, 1)
-        service.server_mode = 1
-        client = _Node(3, 1, conn_type="router")
-        try:
-            dispatcher._start_connection_workers(service)
-            dispatcher._start_connection_workers(client)
-            assert len(dispatcher._pools[_conn_key(service)].threads) == 2
-            assert len(dispatcher._pools[_conn_key(client)].threads) == 3
-            dispatcher._stop_connection_workers(_conn_key(client))
-            assert list(dispatcher._pools) == [_conn_key(service)]
-        finally:
-            _stop_pools(dispatcher)
-
-    def test_start_workers_is_idempotent(self):
-        from daffi._task_dispatcher import TaskDispatcher, _conn_key
-
-        dispatcher = TaskDispatcher()
-        node = _Node(3, 1, conn_type="router")
-        try:
-            dispatcher._start_connection_workers(node)
-            dispatcher._start_connection_workers(node)
-            assert len(dispatcher._pools[_conn_key(node)].threads) == 3
-        finally:
-            _stop_pools(dispatcher)
-
-    def test_pool_leaves_the_backlog_in_the_native_queue(self, monkeypatch):
-        """The poller used to move every queued request into the pool's
-        unbounded queue, so the native bound (ServiceOverloaded) never
-        applied and the backlog grew without limit in Python."""
-        import threading
-        from daffi import _task_dispatcher
-        from daffi._task_dispatcher import TaskDispatcher, _conn_key
-        from daffi._bindings import MessageFlag
-
-        n, total = 2, 100
-        release = threading.Event()
-        done = []
-
-        def slow_callback(func_name, serde, data, accepted, exposed):
-            release.wait(10)
-            done.append(data)
-            return None, MessageFlag.RESPONSE, serde
-
-        monkeypatch.setattr(_task_dispatcher, "_invoke_callback", slow_callback)
-        native = [
-            (i + 1, i, MessageFlag.REQUEST, 1, "caller", "me", "f", False)
-            for i in range(total)
-        ]
-
-        class Wakeup:
-            signals = 0
-
-            def signal(self):
-                Wakeup.signals += 1
-
-        dispatcher = TaskDispatcher()
-        dispatcher.pollers = (lambda _: native.pop(0) if native else None,) * 2
-        node = _Node(n, 1, conn_type="router")
-        node.logger = logging.getLogger("test-backlog")
-        me = threading.current_thread()
-        dispatcher._poller = me
-        dispatcher.connections.add(node)
-        try:
-            dispatcher._start_connection_workers(node)
-            dispatcher._pools[_conn_key(node)].wakeup = Wakeup()
-            dispatcher._drain_tasks(node, me)
-            assert len(native) >= total - 2 * n, "the poller took the whole backlog"
-
-            release.set()
-            deadline = time.monotonic() + 10
-            while native and time.monotonic() < deadline:
-                if Wakeup.signals:
-                    Wakeup.signals = 0
-                    dispatcher._drain_tasks(node, me)
-                time.sleep(0.001)
-            assert not native, "workers never asked the poller to resume"
-            while len(done) < total and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert sorted(done) == list(range(total))
-        finally:
-            release.set()
-            _stop_pools(dispatcher)
-
-
-class _AsyncHarness:
-    """An AsyncTaskDispatcher fed from a list instead of the native queue.
-
-    Each request runs until :attr:`release` is set, so a test can see how
-    many run at once.
-    """
-
-    CONN = 1
-
-    def __init__(self, workers: int, queued: int) -> None:
-        import logging
-
-        from daffi._bindings import MessageFlag
-        from daffi._task_dispatcher import _ConnEntry
-        from daffi._wakeup import WakeupFd
-        from daffi.aio._task_dispatcher import AsyncTaskDispatcher
-
-        self.d = AsyncTaskDispatcher(workers=workers)
-        self.queue = [
-            (uuid, b"", MessageFlag.REQUEST, 1, "caller", "", "fn", False)
-            for uuid in range(1, queued + 1)
-        ]
-        self.node = _Node(workers, self.CONN)
-        self.node.logger = logging.getLogger("test-aio-dispatcher")
-        self.entry = _ConnEntry(self.node, WakeupFd(), WakeupFd(pipe=True))
-        self.d._conns[self.CONN] = self.entry
-        self.d.connections.add(self.node)
-        self.d.pollers = (self._take, self._take)
-        self.d._run_task = self._run
-        self.release = asyncio.Event()
-        self.started: list[int] = []
-        self.finished: list[int] = []
-
-    def _take(self, conn_num):
-        task = self.queue.pop(0) if self.queue else None
+    def take(self, _conn_num):
+        task = self.tasks.pop(0) if self.tasks else None
         if isinstance(task, Exception):
             raise task
         return task
 
-    async def _run(self, uuid, *_):
-        self.started.append(uuid)
-        await self.release.wait()
-        self.finished.append(uuid)
 
-    async def drain(self) -> None:
-        await self.d._drain_tasks(self.node, self.CONN)
-        await asyncio.sleep(0)
+def _wait_until(condition, timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
 
-    async def settle(self) -> None:
-        while self.d._running:
-            await asyncio.sleep(0)
+
+class _SyncHarness:
+    def __init__(self, monkeypatch, *services: Service, workers: int = 1) -> None:
+        self.replies: dict = {}
+        monkeypatch.setattr(
+            "daffi._task_dispatcher._send_reply",
+            lambda server, conn_num, uuid, to, name, outcome, logger: (
+                self.replies.__setitem__(uuid, outcome)
+            ),
+        )
+        self.hosted = HostedServices(WorkerThreads)
+        self.hosted.add(services, workers)
+        self.dispatcher = TaskDispatcher()
+        self.node = _Node(self.hosted)
+        self.dispatcher._poller = threading.current_thread()
+        self.dispatcher.connections.add(self.node)
+        self.connect()
+
+    def connect(self) -> None:
+        self.entry = _ConnEntry(self.node, WakeupFd(), WakeupFd(pipe=True))
+        self.dispatcher._conns[_conn_key(self.node)] = self.entry
+
+    def drain(self, *tasks) -> None:
+        queue = _Queue(*tasks)
+        self.dispatcher.pollers = (queue.take,) * 2
+        self.dispatcher._drain_tasks(self.node, threading.current_thread())
+        assert not queue.tasks
 
     def close(self) -> None:
-        for task in self.d._running:
-            task.cancel()
-        self.entry.wakeup.close()
-        self.entry.lifecycle.close()
-
-
-@pytest.mark.asyncio
-class TestAsyncTaskDispatcherWorkers:
-    async def test_default_is_one_like_the_sync_dispatcher(self):
-        from daffi._task_dispatcher import TaskDispatcher
-        from daffi.aio._task_dispatcher import AsyncTaskDispatcher
-
-        assert (
-            AsyncTaskDispatcher.DEFAULT_WORKERS == TaskDispatcher.DEFAULT_WORKERS == 1
+        self.hosted.close()
+        # A late reply would be recorded by the next test.
+        names = tuple(f"daffi-{name}-" for name in self.hosted.services)
+        _wait_until(
+            lambda: not any(t.name.startswith(names) for t in threading.enumerate())
         )
-        assert AsyncTaskDispatcher().workers == 1
+        self.dispatcher._control.close()
 
-    async def test_runs_up_to_workers_at_once(self):
-        h = _AsyncHarness(workers=3, queued=5)
-        try:
-            await h.drain()
-            assert h.started == [1, 2, 3]
-            # The rest stay in the native queue, so it can push back.
-            assert len(h.queue) == 2
-            assert h.d._starved == {h.CONN}
-        finally:
-            h.close()
 
-    async def test_workers_1_runs_one_at_a_time(self):
-        h = _AsyncHarness(workers=1, queued=3)
-        try:
-            await h.drain()
-            assert h.started == [1]
-            assert len(h.queue) == 2
-        finally:
-            h.close()
+class _Blocking(Service):
+    def __init__(self, name: str) -> None:
+        super().__init__(service_name=name)
+        self.release = threading.Event()
+        self.threads: list = []
 
-    async def test_freed_slot_resumes_a_starved_connection(self):
-        h = _AsyncHarness(workers=2, queued=3)
-        try:
-            await h.drain()
-            assert h.started == [1, 2]
-            h.release.set()
-            await h.settle()
-            # The native layer will not signal again: a freed slot must.
-            assert h.entry.wakeup.read_fd in h.d._ready
-            assert h.d._starved == set()
-            await h.drain()
-            await h.settle()
-            assert h.finished == [1, 2, 3]
-        finally:
-            h.close()
+    def work(self):
+        self.threads.append(threading.current_thread())
+        assert self.release.wait(10)
+        return "done"
 
-    async def test_unreadable_task_is_skipped(self):
-        h = _AsyncHarness(workers=4, queued=2)
-        h.queue.insert(0, UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"))
-        try:
-            await h.drain()
-            assert h.started == [1, 2]
-        finally:
-            h.close()
+    def ping(self):
+        return "pong"
+
+
+@pytest.fixture
+def sync_pair(monkeypatch):
+    a, b = _Blocking("a"), _Blocking("b")
+    harness = _SyncHarness(monkeypatch, a, b)
+    yield harness, a, b
+    a.release.set()
+    b.release.set()
+    harness.close()
+
+
+class TestSync:
+    def test_the_poller_empties_the_queue_and_runs_nothing(self, sync_pair):
+        """One busy service used to leave the calls of the others unread."""
+        harness, a, b = sync_pair
+        harness.drain(
+            *(_request(i, "a.work") for i in range(50)), _request(99, "b.ping")
+        )
+        _wait_until(lambda: 99 in harness.replies)
+        assert harness.replies[99][0] == "pong"
+        assert len(a.threads) == 1
+        assert threading.current_thread() not in a.threads
+        a.release.set()
+        _wait_until(lambda: len(harness.replies) == 51)
+
+    def test_an_unknown_method_is_refused(self, sync_pair):
+        harness, *_ = sync_pair
+        harness.drain(_request(1, "a.nope"), _request(2, "nope"))
+        for uuid in (1, 2):
+            (name, _, message, _), flag, _ = harness.replies[uuid]
+            assert flag == MessageFlag.ERROR
+            assert name == "LookupError" and "not offered" in message
+
+    def test_an_overloaded_service_is_refused_alone(self, sync_pair, monkeypatch):
+        monkeypatch.setattr(_workers, "MAX_PENDING", 1)
+        harness, a, _ = sync_pair
+        harness.drain(_request(0, "a.work"))
+        _wait_until(lambda: a.threads)
+        harness.drain(*(_request(i, "a.work") for i in (1, 2)), _request(3, "b.ping"))
+        assert harness.replies[2][0][0] == "ServiceOverloaded"
+        _wait_until(lambda: 3 in harness.replies)
+        assert harness.replies[3][0] == "pong"
+        assert 1 not in harness.replies
+
+    def test_no_reply_on_a_connection_that_replaced_the_calls_one(self, sync_pair):
+        """The uuid means nothing to the new peer.  Its calls wait for the
+        same workers, so never more than N run."""
+        harness, a, _ = sync_pair
+        harness.drain(_request(1, "a.work"), _request(2, "a.work"))
+        _wait_until(lambda: a.threads)
+        harness.connect()  # Same conn_num.
+        harness.drain(_request(3, "a.work"))
+        time.sleep(0.05)
+        assert len(a.threads) == 1
+        a.release.set()
+        _wait_until(lambda: 3 in harness.replies)
+        assert set(harness.replies) == {3}
+        # The call that had not started was dropped, not run for nobody.
+        assert len(a.threads) == 2
+
+    def test_an_unreadable_task_is_skipped(self, sync_pair):
+        harness, *_ = sync_pair
+        bad = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+        harness.drain(bad, _request(1, "b.ping"))
+        _wait_until(lambda: 1 in harness.replies)
+
+
+class _AsyncBlocking(AsyncService):
+    def __init__(self, name: str) -> None:
+        super().__init__(service_name=name)
+        self.release = asyncio.Event()
+        self.started = 0
+
+    async def work(self):
+        self.started += 1
+        await self.release.wait()
+        return "done"
+
+    async def ping(self):
+        return "pong"
+
+
+class _AsyncHarness:
+    def __init__(self, monkeypatch, *services: AsyncService, workers: int = 1) -> None:
+        self.replies: dict = {}
+        monkeypatch.setattr(
+            "daffi.aio._task_dispatcher._send_reply",
+            lambda server, conn_num, uuid, to, name, outcome, logger: (
+                self.replies.__setitem__(uuid, outcome)
+            ),
+        )
+        self.hosted = HostedServices(AsyncWorkers)
+        self.hosted.add(services, workers)
+        self.dispatcher = AsyncTaskDispatcher()
+        self.node = _Node(self.hosted)
+        self.dispatcher.connections.add(self.node)
+        self.connect()
+
+    def connect(self) -> None:
+        self.entry = _ConnEntry(self.node, WakeupFd(), WakeupFd(pipe=True))
+        self.dispatcher._conns[1] = self.entry
+
+    async def drain(self, *tasks) -> None:
+        queue = _Queue(*tasks)
+        self.dispatcher.pollers = (queue.take,) * 2
+        await self.dispatcher._drain_tasks(self.node, 1)
+        assert not queue.tasks
+
+    async def until(self, condition) -> None:
+        async def _wait() -> None:
+            while not condition():
+                await asyncio.sleep(0.005)
+
+        await asyncio.wait_for(_wait(), 10)
+
+
+class TestAsync:
+    pytestmark = pytest.mark.asyncio
+
+    async def test_the_poller_empties_the_queue(self, monkeypatch):
+        a, b = _AsyncBlocking("a"), _AsyncBlocking("b")
+        harness = _AsyncHarness(monkeypatch, a, b, workers=2)
+        await harness.drain(
+            *(_request(i, "a.work") for i in range(200)), _request(999, "b.ping")
+        )
+        await harness.until(lambda: 999 in harness.replies)
+        assert a.started == 2
+        a.release.set()
+        await harness.until(lambda: len(harness.replies) == 201)
+        harness.hosted.close()
+
+    async def test_other_tasks_get_a_turn_during_a_long_queue(self, monkeypatch):
+        a = _AsyncBlocking("a")
+        harness = _AsyncHarness(monkeypatch, a)
+        turns = 0
+
+        async def other():
+            nonlocal turns
+            while True:
+                turns += 1
+                await asyncio.sleep(0)
+
+        task = asyncio.ensure_future(other())
+        await harness.drain(*(_request(i, "a.work") for i in range(1000)))
+        assert turns >= 1000 // AsyncTaskDispatcher.BATCH
+        task.cancel()
+        a.release.set()
+        harness.hosted.close()
+
+    async def test_unknown_method_and_overload_are_refused(self, monkeypatch):
+        monkeypatch.setattr("daffi.aio._workers.MAX_PENDING", 1)
+        a, b = _AsyncBlocking("a"), _AsyncBlocking("b")
+        harness = _AsyncHarness(monkeypatch, a, b)
+        await harness.drain(
+            *(_request(i, "a.work") for i in range(3)),
+            _request(3, "b.ping"),
+            _request(4, "a.nope"),
+        )
+        assert harness.replies[2][0][0] == "ServiceOverloaded"
+        assert harness.replies[4][0][0] == "LookupError"
+        await harness.until(lambda: 3 in harness.replies)
+        assert set(harness.replies) == {2, 3, 4}
+        a.release.set()
+        await harness.until(lambda: len(harness.replies) == 5)
+        harness.hosted.close()
+
+    async def test_calls_of_a_replaced_connection_are_dropped(self, monkeypatch):
+        a = _AsyncBlocking("a")
+        harness = _AsyncHarness(monkeypatch, a)
+        await harness.drain(_request(1, "a.work"), _request(2, "a.work"))
+        await asyncio.sleep(0)
+        harness.connect()
+        await harness.drain(_request(3, "a.work"))
+        a.release.set()
+        await harness.until(lambda: 3 in harness.replies)
+        assert set(harness.replies) == {3}
+        assert a.started == 2
+        harness.hosted.close()
+
+    async def test_an_unreadable_task_is_skipped(self, monkeypatch):
+        b = _AsyncBlocking("b")
+        harness = _AsyncHarness(monkeypatch, b)
+        bad = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+        await harness.drain(bad, _request(1, "b.ping"))
+        await harness.until(lambda: 1 in harness.replies)
+        harness.hosted.close()

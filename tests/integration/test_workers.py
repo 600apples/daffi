@@ -1,26 +1,27 @@
 """
-Integration tests for the thread-worker execution mode.
+Integration tests for the worker threads of a service.
 
-The ``workers`` parameter controls how the callback pool is created.  These
+Every service has ``workers`` threads of its own that run its calls.  These
 tests verify correctness across two topologies:
 
-  Direct     — Client → Service   (workers live inside the Service process)
-  Via Router — Client → Router → Worker   (workers live inside Client processes)
+  Direct     — Client → Service
+  Via Router — Client → Router → Service
 
 Tested aspects
 --------------
   1. Basic round-trip correctness  (echo, arithmetic)
   2. Concurrent callers produce correct results
-  3. CPU-bound callbacks return the right answer
+  3. CPU-bound methods return the right answer
   4. Exception propagation — server-side errors reach the caller
   5. Multiple serde formats work correctly
+
+That workers are never shared between services: see ``test_service_workers.py``.
 """
 
 from __future__ import annotations
 from tests.conftest import active_runtime
 
 import threading
-import time
 import multiprocessing as mp
 
 import pytest
@@ -28,8 +29,9 @@ import pytest
 from .conftest import (
     HOST,
     TIMEOUT,
+    wait_for_copies,
     wait_for_port,
-    wait_for_members,
+    wait_for_services,
     silence_subprocess,
     quiet_kill,
     proc_router,
@@ -44,97 +46,70 @@ CALLS_PER_THREAD = 10  # sequential calls per thread inside concurrent tests
 # pickle it by (module, qualname) and re-import it in the fresh child.
 
 
-def _svc_thread_workers(runtime: str, port: int) -> None:
-    silence_subprocess(runtime)
-    from daffi import SerdeFormat, Service, callback, TCPTransport
+def _calc_service():
+    from daffi import Service
 
-    @callback
+    service = Service("calc")
+
+    @service.callback
     def echo(payload):
         return payload
 
-    @callback
+    @service.callback
     def add(a: int, b: int) -> int:
         return a + b
 
-    @callback
+    @service.callback
     def cpu_work(n: int) -> int:
         return sum(i * i for i in range(n))
 
-    @callback
+    @service.callback
     def fail_if_negative(x: int) -> int:
         if x < 0:
             raise ValueError(f"negative: {x}")
         return x
 
-    svc = Service(
-        app_name="svc-thread",
-        workers=4,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
+    return service
+
+
+def _proc_calc(runtime: str, port: int, workers: int = 4) -> None:
+    """Stand-alone "calc"."""
+    silence_subprocess(runtime)
+    from daffi import SerdeFormat, TCPTransport
+
+    service = _calc_service()
+    service.start(
+        TCPTransport(HOST, port),
+        workers=workers,
         serdes=SerdeFormat.ALL,
+        runtime=runtime,
     )
-    svc.start()
-    svc.join()
+    service.join()
 
 
-def _router_worker_thread(runtime: str, port: int, name: str) -> None:
+def _proc_routed_calc(runtime: str, port: int) -> None:
+    """ "calc" on a router."""
     silence_subprocess(runtime)
-    import time as _t
-    from daffi import Client, callback, TCPTransport
+    from daffi import TCPTransport
 
-    @callback
-    def echo(payload):
-        return payload
-
-    @callback
-    def add(a: int, b: int) -> int:
-        return a + b
-
-    @callback
-    def cpu_work(n: int) -> int:
-        return sum(i * i for i in range(n))
-
-    @callback
-    def fail_if_negative(x: int) -> int:
-        if x < 0:
-            raise ValueError(f"negative: {x}")
-        return x
-
-    client = Client(
-        app_name=name, workers=4, transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    client.connect()
-    try:
-        while True:
-            _t.sleep(1)
-    except (KeyboardInterrupt, SystemExit):
-        pass
-    finally:
-        client.stop()
+    service = _calc_service()
+    service.connect_to_router(TCPTransport(HOST, port), workers=4, runtime=runtime)
+    service.join()
 
 
-def _ping_worker(runtime: str, port: int, name: str) -> None:
-    """Worker for test_multiple_workers_cast — defined at module level so it is
-    picklable by the ``spawn`` start method."""
+def _proc_ping(runtime: str, port: int, label: str) -> None:
+    """One copy of "pinger" for the broadcast test; answers with *label*."""
     silence_subprocess(runtime)
-    import time as _t
-    from daffi import Client, callback, TCPTransport
+    from daffi import Service, TCPTransport
 
-    @callback
+    service = Service("pinger")
+
+    @service.callback
     def ping():
-        return name
+        return label
 
-    c = Client(
-        app_name=name, workers=4, transport=TCPTransport(HOST, port), runtime=runtime
-    )
-    c.connect()
-    try:
-        while True:
-            _t.sleep(1)
-    except (KeyboardInterrupt, SystemExit):
-        pass
-    finally:
-        c.stop()
+    service.connect_to_router(TCPTransport(HOST, port), workers=4, runtime=runtime)
+    service.join()
 
 
 # ── fixtures ───────────────────────────────────────────────────────────────────
@@ -142,60 +117,44 @@ def _ping_worker(runtime: str, port: int, name: str) -> None:
 
 @pytest.fixture
 def svc_thread(free_port):
-    """Service with 4 thread workers."""
+    """Service with 4 worker threads."""
     proc = mp.Process(
-        target=_svc_thread_workers,
-        args=(
-            active_runtime(),
-            free_port,
-        ),
-        daemon=True,
+        target=_proc_calc, args=(active_runtime(), free_port), daemon=True
     )
     proc.start()
     wait_for_port(free_port)
-    time.sleep(0.2)
+    wait_for_services(free_port, "calc")
     yield free_port
     quiet_kill(proc)
 
 
 @pytest.fixture
 def router_thread(free_port):
-    """Router + one Client worker with 4 thread workers."""
+    """Router + one service with 4 worker threads."""
     rproc = mp.Process(
-        target=proc_router,
-        args=(
-            active_runtime(),
-            free_port,
-        ),
-        daemon=True,
+        target=proc_router, args=(active_runtime(), free_port), daemon=True
     )
     rproc.start()
     wait_for_port(free_port)
-    wproc = mp.Process(
-        target=_router_worker_thread,
-        args=(active_runtime(), free_port, "worker-thread"),
-        daemon=True,
+    sproc = mp.Process(
+        target=_proc_routed_calc, args=(active_runtime(), free_port), daemon=True
     )
-    wproc.start()
-    wait_for_members(
-        free_port, {"worker-thread"}, timeout=15.0, probe_name="tw-router-probe"
-    )
+    sproc.start()
+    wait_for_services(free_port, "calc")
     yield free_port
-    quiet_kill(wproc)
+    quiet_kill(sproc)
     quiet_kill(rproc)
 
 
 # ── shared helper ──────────────────────────────────────────────────────────────
 
 
-def _connect(port: int, name: str):
+def _connect(port: int):
     """Create a Client, connect, and return (client, conn)."""
     from daffi import Client, TCPTransport
 
-    client = Client(
-        app_name=name, transport=TCPTransport(HOST, port), runtime=active_runtime()
-    )
-    return client, client.connect()
+    client = Client()
+    return client, client.connect(TCPTransport(HOST, port), runtime=active_runtime())
 
 
 def _concurrent_calls(proxy, fn_name: str, arg_factory, result_fn):
@@ -229,37 +188,39 @@ def _concurrent_calls(proxy, fn_name: str, arg_factory, result_fn):
     return errors
 
 
-# ── Direct: Client → Service, thread workers ──────────────────────────────────
+# ── Direct: Client → Service ──────────────────────────────────────────────────
 
 
 class TestDirectThreadWorkers:
     """Client → Service with workers=4."""
 
     def test_echo(self, svc_thread):
-        client, conn = _connect(svc_thread, "d-th-echo")
-        assert conn.rpc(timeout=TIMEOUT).echo({"key": 42}) == {"key": 42}
+        client, conn = _connect(svc_thread)
+        assert conn.rpc("calc", timeout=TIMEOUT).echo({"key": 42}) == {"key": 42}
         client.stop()
 
     def test_add(self, svc_thread):
-        client, conn = _connect(svc_thread, "d-th-add")
-        assert conn.rpc(timeout=TIMEOUT).add(7, 8) == 15
+        client, conn = _connect(svc_thread)
+        assert conn.rpc("calc", timeout=TIMEOUT).add(7, 8) == 15
         client.stop()
 
     def test_cpu_work(self, svc_thread):
-        client, conn = _connect(svc_thread, "d-th-cpu")
+        client, conn = _connect(svc_thread)
         n = 2_000
-        assert conn.rpc(timeout=TIMEOUT).cpu_work(n) == sum(i * i for i in range(n))
+        assert conn.rpc("calc", timeout=TIMEOUT).cpu_work(n) == sum(
+            i * i for i in range(n)
+        )
         client.stop()
 
     def test_exception_propagation(self, svc_thread):
-        client, conn = _connect(svc_thread, "d-th-exc")
+        client, conn = _connect(svc_thread)
         with pytest.raises(Exception, match="negative"):
-            conn.rpc(timeout=TIMEOUT).fail_if_negative(-1)
+            conn.rpc("calc", timeout=TIMEOUT).fail_if_negative(-1)
         client.stop()
 
     def test_concurrent_echo(self, svc_thread):
-        client, conn = _connect(svc_thread, "d-th-c-echo")
-        proxy = conn.rpc(timeout=TIMEOUT)
+        client, conn = _connect(svc_thread)
+        proxy = conn.rpc("calc", timeout=TIMEOUT)
         errors = _concurrent_calls(
             proxy,
             fn_name="echo",
@@ -270,8 +231,8 @@ class TestDirectThreadWorkers:
         assert not errors, f"{len(errors)} failures: {errors[:3]}"
 
     def test_concurrent_add(self, svc_thread):
-        client, conn = _connect(svc_thread, "d-th-c-add")
-        proxy = conn.rpc(timeout=TIMEOUT)
+        client, conn = _connect(svc_thread)
+        proxy = conn.rpc("calc", timeout=TIMEOUT)
         errors = _concurrent_calls(
             proxy,
             fn_name="add",
@@ -291,62 +252,59 @@ class TestDirectThreadWorkers:
             pytest.skip(f"{serde_name} not available")
         payload = {"hello": "world", "n": 42}
         wire = json.dumps(payload) if serde_name == "OPAQUE" else payload
-        client, conn = _connect(svc_thread, f"d-th-serde-{serde_name.lower()}")
-        assert conn.rpc(timeout=TIMEOUT, serde=serde).echo(wire) == wire
+        client, conn = _connect(svc_thread)
+        assert conn.rpc("calc", timeout=TIMEOUT, serde=serde).echo(wire) == wire
         client.stop()
 
-    def test_workers_count_inline_baseline(self, free_port):
-        """workers=1 (inline) still processes requests correctly."""
+    def test_one_worker_baseline(self, free_port):
+        """workers=1 still processes requests correctly."""
         proc = mp.Process(
-            target=_svc_thread_workers,
-            args=(
-                active_runtime(),
-                free_port,
-            ),
-            daemon=True,
+            target=_proc_calc, args=(active_runtime(), free_port, 1), daemon=True
         )
         proc.start()
         wait_for_port(free_port)
-        time.sleep(0.15)
+        wait_for_services(free_port, "calc")
         try:
-            client, conn = _connect(free_port, "d-th-inline")
-            assert conn.rpc(timeout=TIMEOUT).add(1, 2) == 3
+            client, conn = _connect(free_port)
+            assert conn.rpc("calc", timeout=TIMEOUT).add(1, 2) == 3
             client.stop()
         finally:
             quiet_kill(proc)
 
 
-# ── Router topology, thread workers ───────────────────────────────────────────
+# ── Router topology ───────────────────────────────────────────────────────────
 
 
 class TestRouterThreadWorkers:
-    """Client → Router → Worker(Client, workers=4)."""
+    """Client → Router → Service with workers=4."""
 
     def test_echo(self, router_thread):
-        client, conn = _connect(router_thread, "r-th-echo")
-        assert conn.rpc(timeout=TIMEOUT).echo("hello") == "hello"
+        client, conn = _connect(router_thread)
+        assert conn.rpc("calc", timeout=TIMEOUT).echo("hello") == "hello"
         client.stop()
 
     def test_add(self, router_thread):
-        client, conn = _connect(router_thread, "r-th-add")
-        assert conn.rpc(timeout=TIMEOUT).add(100, 200) == 300
+        client, conn = _connect(router_thread)
+        assert conn.rpc("calc", timeout=TIMEOUT).add(100, 200) == 300
         client.stop()
 
     def test_cpu_work(self, router_thread):
-        client, conn = _connect(router_thread, "r-th-cpu")
+        client, conn = _connect(router_thread)
         n = 1_000
-        assert conn.rpc(timeout=TIMEOUT).cpu_work(n) == sum(i * i for i in range(n))
+        assert conn.rpc("calc", timeout=TIMEOUT).cpu_work(n) == sum(
+            i * i for i in range(n)
+        )
         client.stop()
 
     def test_exception_propagation(self, router_thread):
-        client, conn = _connect(router_thread, "r-th-exc")
+        client, conn = _connect(router_thread)
         with pytest.raises(Exception, match="negative"):
-            conn.rpc(timeout=TIMEOUT).fail_if_negative(-99)
+            conn.rpc("calc", timeout=TIMEOUT).fail_if_negative(-99)
         client.stop()
 
     def test_concurrent_calls(self, router_thread):
-        client, conn = _connect(router_thread, "r-th-conc")
-        proxy = conn.rpc(timeout=TIMEOUT)
+        client, conn = _connect(router_thread)
+        proxy = conn.rpc("calc", timeout=TIMEOUT)
         errors = _concurrent_calls(
             proxy,
             fn_name="add",
@@ -356,40 +314,34 @@ class TestRouterThreadWorkers:
         client.stop()
         assert not errors, f"{len(errors)} failures: {errors[:3]}"
 
-    def test_multiple_workers_cast(self, free_port):
-        """cast() reaches multiple thread-worker clients via router."""
-        N = 3
+    def test_broadcast_reaches_every_copy(self, free_port):
+        """broadcast() reaches several processes that run the same service."""
+        labels = {f"copy-{i}" for i in range(3)}
 
         rproc = mp.Process(
-            target=proc_router,
-            args=(
-                active_runtime(),
-                free_port,
-            ),
-            daemon=True,
+            target=proc_router, args=(active_runtime(), free_port), daemon=True
         )
         rproc.start()
         wait_for_port(free_port)
-        wprocs = [
+        copies = [
             mp.Process(
-                target=_ping_worker,
-                args=(active_runtime(), free_port, f"tw-{i}"),
+                target=_proc_ping,
+                args=(active_runtime(), free_port, label),
                 daemon=True,
             )
-            for i in range(N)
+            for label in labels
         ]
-        for p in wprocs:
+        for p in copies:
             p.start()
-        expected = {f"tw-{i}" for i in range(N)}
-        wait_for_members(free_port, expected, timeout=15.0, probe_name="tw-cast-probe")
+        wait_for_copies(free_port, "pinger", len(labels))
 
         try:
-            client, conn = _connect(free_port, "r-th-cast")
-            results = conn.cast(timeout=TIMEOUT).ping()
-            assert len(results) == N
-            assert set(results.values()) == {f"tw-{i}" for i in range(N)}
+            client, conn = _connect(free_port)
+            results = conn.broadcast("pinger", timeout=TIMEOUT).ping()
+            assert len(results) == len(labels)
+            assert set(results.values()) == labels
             client.stop()
         finally:
-            for p in wprocs:
+            for p in copies:
                 quiet_kill(p)
             quiet_kill(rproc)

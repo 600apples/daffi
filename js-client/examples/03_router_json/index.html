@@ -26,7 +26,7 @@
 <body>
 
 <h1>daffi browser caller — Router <span class="badge">JSON</span></h1>
-<p>Browser → Router → Python worker. The Python worker runs the callbacks.</p>
+<p>Browser → Router → Python service. The Python service runs the callbacks.</p>
 
 <div class="card">
   <label>Router WebSocket URL</label>
@@ -66,10 +66,10 @@
     log(`Connecting to router at ${url} …`, 'inf');
     try {
       const client = new DaffiClient('browser-json-caller', {
-        wsUrl: url,
+        serde: 'json',  // for every call that does not name its own
       });
       client.addEventHandler(e => log(`event: ${e.member} → ${e.type}`, 'inf'));
-      conn = await client.connect();
+      conn = await client.connect(url);
       log('Connected to router!', 'ok');
       ['btnReverse','btnWc','btnDisconnect'].forEach(id => document.getElementById(id).disabled = false);
       document.getElementById('btnConnect').disabled = true;
@@ -89,7 +89,7 @@
     const text = document.getElementById('reverseText').value;
     log(`→ reverse(${JSON.stringify(text)}) …`);
     try {
-      const result = await conn.rpc({ serde: 'json', timeout: 5000 }).reverse(text);
+      const result = await conn.rpc('text', { timeout: 5000 }).reverse(text);
       log(`← reverse = ${JSON.stringify(result)}`, 'ok');
     } catch (err) { log(`Error: ${err}`, 'err'); }
   };
@@ -98,7 +98,7 @@
     const text = document.getElementById('wcText').value;
     log(`→ word_count(${JSON.stringify(text)}) …`);
     try {
-      const result = await conn.rpc({ serde: 'json', timeout: 5000 }).word_count(text);
+      const result = await conn.rpc('text', { timeout: 5000 }).word_count(text);
       log(`← word_count = ${result}`, 'ok');
     } catch (err) { log(`Error: ${err}`, 'err'); }
   };

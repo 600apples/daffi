@@ -1,9 +1,8 @@
 """
 Shared helpers and fixtures for daffi integration tests.
 
-All integration tests use the current public API:
-  Router / Service / Client / callback / alias
-instead of the removed Global / FG / BG / PERIOD / fetcher layer.
+The fixtures start a service named ``SERVICE`` that offers ``echo`` and ``add``,
+stand alone or on a router.
 """
 
 from __future__ import annotations
@@ -41,6 +40,9 @@ mp.set_start_method("spawn", force=True)
 HOST = "127.0.0.1"
 TIMEOUT = 30  # per-call RPC timeout in seconds
 
+# What the service of the fixtures below is called: ``conn.rpc(SERVICE).echo(1)``.
+SERVICE = "integ"
+
 
 # ── low-level helpers (importable by test modules) ─────────────────────────────
 
@@ -57,37 +59,41 @@ def wait_for_port(port: int, timeout: float = 15.0) -> None:
     raise TimeoutError(f"Port {HOST}:{port} did not open within {timeout}s")
 
 
-def wait_for_members(
-    port: int,
-    expected: set[str],
-    *,
-    timeout: float = 15.0,
-    probe_name: str = "_fx-probe",
-) -> None:
-    """Open a throw-away Client, wait until every name in *expected* is
-    registered with the router/service on *port*, and disconnect.
+def wait_for_services(port: int, *services: str, timeout: float = 15.0) -> None:
+    """Block until every named service is offered on *port*, seen by a
+    throw-away client."""
+    from daffi import Client, TCPTransport
 
-    Deterministic replacement for ``time.sleep(N)`` in fixtures that spawn
-    multiple worker subprocesses and need all of them registered before the
-    test body issues a cast() / rpc() call.  Critical under the ``spawn``
-    start method, where per-subprocess startup can easily exceed a second
-    on macOS.
-    """
-    from daffi import (
-        Client,
-        TCPTransport,
-    )  # noqa: PLC0415 — import lazily so fresh spawned
-
-    # children don't pull daffi in during fixture
-    # import.
-    client = Client(
-        app_name=probe_name,
-        transport=TCPTransport(HOST, port),
-        runtime=active_runtime(),
-    )
-    conn = client.connect()
+    client = Client()
+    conn = client.connect(TCPTransport(HOST, port), runtime=active_runtime())
     try:
-        conn.wait_for_members(*expected, timeout=timeout)
+        conn.wait_for_services(*services, timeout=timeout)
+    finally:
+        client.stop()
+
+
+def wait_for_copies(
+    port: int, service_name: str, count: int, *, timeout: float = 15.0
+) -> None:
+    """Block until *count* nodes on *port* offer *service_name*."""
+    from daffi import Client, TCPTransport
+    from daffi._bindings import get_available_members, invalidate_members
+
+    client = Client()
+    client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            invalidate_members(client._conn_num)
+            found = sum(
+                any(m.rpartition(".")[0] == service_name for m in node["methods"] or ())
+                for node in get_available_members(client._conn_num)
+            )
+            if found >= count:
+                return
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{found} of {count} copies of {service_name!r}")
+            time.sleep(0.05)
     finally:
         client.stop()
 
@@ -97,10 +103,6 @@ def silence_subprocess(runtime: str) -> None:
 
     Called at the very start of every subprocess target so that Zig native
     prints and daffi logs don't pollute pytest output.
-
-    Also clears ``EXECUTOR_REGISTRY`` — harmless under ``spawn`` (the child
-    starts with an empty registry anyway) but keeps behaviour identical if
-    someone switches the start method back to fork for debugging.
     """
     devnull = os.open(os.devnull, os.O_WRONLY)
     os.dup2(devnull, 1)
@@ -114,11 +116,6 @@ def silence_subprocess(runtime: str) -> None:
     from daffi import dfcore
 
     dfcore.setRuntime(runtime)
-
-    from daffi.registry._executor_registry import EXECUTOR_REGISTRY  # noqa: PLC0415
-
-    EXECUTOR_REGISTRY.subscribers.clear()
-    EXECUTOR_REGISTRY.registry.clear()
 
 
 def quiet_kill(proc: mp.Process, timeout: float = 5.0) -> None:
@@ -141,79 +138,60 @@ def quiet_kill(proc: mp.Process, timeout: float = 5.0) -> None:
 # ── common subprocess entry points ─────────────────────────────────────────────
 
 
-def proc_service(
-    runtime: str, port: int, app_name: str = "integ-service", workers: int = 4
-) -> None:
-    """Service subprocess: registers echo + add callbacks, then joins."""
-    silence_subprocess(runtime)
-    from daffi import Service, callback, SerdeFormat, TCPTransport
+def _echo_service(service_name: str):
+    from daffi import Service
 
-    @callback
+    service = Service(service_name)
+
+    @service.callback
     def echo(payload):
         return payload
 
-    @callback
+    @service.callback
     def add(a: int, b: int) -> int:
         return a + b
 
+    return service
+
+
+def proc_service(
+    runtime: str, port: int, service_name: str = SERVICE, workers: int = 4
+) -> None:
+    """Stand-alone service with ``echo`` and ``add``."""
+    silence_subprocess(runtime)
+    from daffi import TCPTransport
+
     transport = TCPTransport(HOST, port)
     transport.websocket_allowed_origins = ["http://localhost"]
-    svc = Service(
-        app_name=app_name,
-        workers=workers,
-        transport=transport,
-        runtime=runtime,
-        serdes=SerdeFormat.ALL,
-    )
-    svc.start()
-    svc.join()
+    service = _echo_service(service_name)
+    service.start(transport, workers=workers, runtime=runtime)
+    service.join()
 
 
-def proc_router(runtime: str, port: int, app_name: str = "integ-router") -> None:
-    """Router subprocess: pure message broker, no callbacks."""
+def proc_router(runtime: str, port: int) -> None:
+    """Router: passes calls on, offers nothing."""
     silence_subprocess(runtime)
     from daffi import Router, TCPTransport
 
     transport = TCPTransport(HOST, port)
     transport.websocket_allowed_origins = ["http://localhost"]
-    r = Router(
-        app_name=app_name,
-        transport=transport,
-        runtime=runtime,
-    )
-    r.start()
-    r.join()
+    router = Router()
+    router.start(transport, runtime=runtime)
+    router.join()
 
 
-def proc_worker(runtime: str, port: int, app_name: str, workers: int = 4) -> None:
-    """Client+callback worker subprocess: registers echo + add, keeps running."""
+def proc_routed_service(
+    runtime: str, port: int, service_name: str = SERVICE, workers: int = 4
+) -> None:
+    """Service with ``echo`` and ``add``, connected to the router on *port*."""
     silence_subprocess(runtime)
-    import time as _time
-    from daffi import Client, callback, SerdeFormat, TCPTransport
+    from daffi import TCPTransport
 
-    @callback
-    def echo(payload):
-        return payload
-
-    @callback
-    def add(a: int, b: int) -> int:
-        return a + b
-
-    client = Client(
-        app_name=app_name,
-        workers=workers,
-        transport=TCPTransport(HOST, port),
-        runtime=runtime,
-        serdes=SerdeFormat.ALL,
+    service = _echo_service(service_name)
+    service.connect_to_router(
+        TCPTransport(HOST, port), workers=workers, runtime=runtime
     )
-    client.connect()
-    try:
-        while True:
-            _time.sleep(1)
-    except (KeyboardInterrupt, SystemExit):
-        pass
-    finally:
-        client.stop()
+    service.join()
 
 
 # ── pytest fixtures ────────────────────────────────────────────────────────────
@@ -241,14 +219,14 @@ def direct_service(free_port):
     )
     proc.start()
     wait_for_port(free_port)
-    wait_for_members(free_port, {"integ-service"})
+    wait_for_services(free_port, SERVICE)
     yield free_port
     quiet_kill(proc)
 
 
 @pytest.fixture
-def router_with_worker(free_port):
-    """Start Router + one Worker subprocess; yield the router port."""
+def router_with_service(free_port):
+    """Start Router + one Service subprocess; yield the router port."""
     rproc = mp.Process(
         target=proc_router,
         args=(
@@ -261,12 +239,12 @@ def router_with_worker(free_port):
     wait_for_port(free_port)
 
     wproc = mp.Process(
-        target=proc_worker,
-        args=(active_runtime(), free_port, "integ-worker"),
+        target=proc_routed_service,
+        args=(active_runtime(), free_port),
         daemon=True,
     )
     wproc.start()
-    wait_for_members(free_port, {"integ-worker"})
+    wait_for_services(free_port, SERVICE)
     yield free_port
     quiet_kill(wproc)
     quiet_kill(rproc)

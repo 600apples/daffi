@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "daffi"
 dynamic = ["version"]
-description = "Lightweight inter-process RPC framework with a high-performance native core"
+description = "Daffi is a lightweight, high-performance inter-process communication framework powered by a compiled native core. Connect Python applications, distribute workloads, and exchange data with exceptional speed and minimal overhead."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"

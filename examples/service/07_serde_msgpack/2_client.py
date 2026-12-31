@@ -8,14 +8,13 @@ supported natively in many languages.
 Run 1_service.py first.
 """
 
-from daffi import Client, TCPTransport
-from daffi import SerdeFormat, TCPTransport
+from daffi import Client, SerdeFormat, TCPTransport
 
 if __name__ == "__main__":
-    client = Client(app_name="msgpack-client", transport=TCPTransport("0.0.0.0", 5007))
-    conn = client.connect()
+    client = Client(client_name="msgpack-client", serde=SerdeFormat.MSGPACK)
+    conn = client.connect(TCPTransport("127.0.0.1", 5007))
 
-    rpc = conn.rpc(timeout=5, serde=SerdeFormat.MSGPACK)
+    rpc = conn.rpc("records", timeout=5)
 
     records = [
         {"First_Name": "Alice", "Last_Name": "Smith", "Age": 30},

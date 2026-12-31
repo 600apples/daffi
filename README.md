@@ -7,8 +7,8 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A lightweight inter-process communication framework powered by a compiled native core.
-Connect Python applications, distribute workloads, and exchange data with minimal overhead.
+Daffi is a lightweight, high-performance inter-process communication framework powered by a compiled native core.
+Connect Python applications, distribute workloads, and exchange data with exceptional speed and minimal overhead.
 
 **📖 Full documentation: [https://600apples.github.io/daffi/](https://600apples.github.io/daffi/)**
 
@@ -16,11 +16,11 @@ Connect Python applications, distribute workloads, and exchange data with minima
 
 ## Why Daffi?
 
-- **No external broker required** — Establish direct connections without additional infrastructure.
 - **Simple remote calls** — Invoke remote functions through familiar Python interfaces.
 - **Multiple communication patterns** — Support RPC, broadcast, and streaming.
 - **Native runtime** — Choose between threaded and event-driven connection handling.
 - **Efficient data transfer** — Exchange large binary payloads with minimal overhead.
+- **High-performance execution** — Deliver exceptional throughput and minimal latency, outperforming conventional Python RPC solutions.
 
 ---
 
@@ -31,11 +31,11 @@ and distributed communication through a Router.
 
 #### Core components
 
-| Component | Description                                                                               |
-|-----------|-------------------------------------------------------------------------------------------|
-| `Service` | Listens for incoming connections and exposes remotely callable _@callback_ functions.     |
-| `Router`  | orwards messages between connected nodes. It does not execute callbacks itself.           |
-| `Client`  | Connects to a Service or Router. It can issue remote calls, expose callbacks, or do both. |
+| Component | Description                                                                              |
+|-----------|------------------------------------------------------------------------------------------|
+| `Service` | Offers methods under a service name, stand-alone or through a Router. It makes no calls. |
+| `Router`  | Forwards the calls of clients to services. It runs no methods itself.                    |
+| `Client`  | Connects to a Service or a Router and makes calls.                                       |
 
 #### Direct communication
 
@@ -43,20 +43,26 @@ In a direct connection, a Client communicates with a Service.
 
 ![Direct communication](https://raw.githubusercontent.com/600apples/daffi/main/docs/images/direct_communication.png)
 
-- The Service exposes callbacks.
-- The Client invokes those callbacks remotely.
+- The Service offers methods.
+- The Client calls those methods remotely.
+- Many Clients can connect to the same Service at once.
+- Several services of one process can share one address.
 
 #### Distributed communication
 
-A Router enables multiple Clients to participate in a shared communication network.
+A Router connects any number of Clients with any number of Services.
 
-![Distributed communication](https://raw.githubusercontent.com/600apples/daffi/main/docs/images/distributed_worker_arch.png)
+![Distributed communication](https://raw.githubusercontent.com/600apples/daffi/main/docs/images/distributed_service_arch.png)
 
-- Workers expose callbacks through their Client connections.
-- Callers invoke remote functions through the Router.
-- The Router forwards calls to matching workers.
-- Multiple workers can provide the same callback.
+- Services connect to the Router and offer their methods through it.
+- Clients call those methods through the Router.
+- Several processes can run a copy of the same service.
+- `rpc()` calls one copy; the copies take turns (round-robin).
+- `broadcast()` calls every copy.
 
+A process that has to do both runs a `Service` and a `Client`.
+
+See [Architecture](https://600apples.github.io/daffi/architecture/) for the details.
 
 ---
 
@@ -66,197 +72,222 @@ A Router enables multiple Clients to participate in a shared communication netwo
 pip install daffi
 ```
 
-Requires Python 3.10 or newer.
+Requires Python 3.10 or newer. Linux and macOS are supported.
 
 ## Quick start — direct communication
 
-1. Create a `Service` instance.
+1. Create a `Service`. Every public method of the class can be called remotely.
 
 `service.py`:
+
 ```python
-from daffi import Service, callback, TCPTransport
+from daffi import Service, TCPTransport
 
-@callback
-def add(a: float, b: float) -> float:
-    return a + b
+class CalcService(Service):
+    service_name = "calc"
 
-@callback
-def greet(name: str) -> str:
-    return f"Hello, {name}!"
+    def add(self, a: float, b: float) -> float:
+        return a + b
 
-svc = Service(app_name="my-service", transport=TCPTransport("127.0.0.1", 5000))
-svc.start()
-svc.join()          # block until svc.stop() is called
+    def greet(self, name: str) -> str:
+        return f"Hello, {name}!"
+
+service = CalcService()
+service.start(TCPTransport("127.0.0.1", 5000))
+service.join()  # block until Ctrl+C or service.stop()
 ```
 
-2. Connect a `Client` to the Service.
+2. Connect a `Client` and name the service in each call.
 
 `client.py`:
+
 ```python
 from daffi import Client, TCPTransport
 
-client = Client(app_name="my-client", transport=TCPTransport("127.0.0.1", 5000))
-conn = client.connect()
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 5000))
 
-result = conn.rpc().add(1, 2)     # → 3.0
-greeting = conn.rpc().greet("Alice")  # → "Hello, Alice!"
+result = conn.rpc("calc").add(1, 2)         # → 3
+greeting = conn.rpc("calc").greet("Alice")  # → "Hello, Alice!"
 
 client.stop()
 ```
 
 3. Run the example.
 
-Start the Service first:
+Start the service first:
 
 ```bash
 python service.py
 ```
+
 Then, in another terminal:
 
 ```bash
 python client.py
 ```
 
-##  Distributed architecture — Router and Workers
+## Distributed architecture — Router and Services
 
-1. Start a `Router` instance.
+1. Start a `Router`.
 
 `router.py`:
+
 ```python
 from daffi import Router, TCPTransport
 
-router = Router(transport=TCPTransport("127.0.0.1", 6000))
-router.start()
+router = Router()
+router.start(TCPTransport("127.0.0.1", 6000))
 router.join()
 ```
 
-2. Register a `Worker`
+2. Connect a service to the Router. A service can also be made of plain functions.
 
-`worker.py`:
+`service.py`:
+
 ```python
-from daffi import Client, callback, TCPTransport
+from daffi import Service, TCPTransport
 
-@callback
+tasks = Service("tasks")
+
+@tasks.callback
 def process(task: str) -> str:
     return f"done: {task}"
 
-client = Client(app_name="worker-1", transport=TCPTransport("127.0.0.1", 6000))
-client.connect()
-client.join()   # block until Ctrl+C / SIGTERM
+tasks.connect_to_router(TCPTransport("127.0.0.1", 6000))
+tasks.join()  # block until Ctrl+C
 ```
 
-3. Create a `Client`.
+3. Create a client.
 
 `caller.py`:
+
 ```python
 from daffi import Client, TCPTransport
 
-client = Client(app_name="caller", transport=TCPTransport("127.0.0.1", 6000))
-conn = client.connect()
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 6000))
 
-# RPC — routed to one worker (round-robin if many workers expose the same function)
-result = conn.rpc().process("job-42")
+# One running copy of the service; several copies take turns.
+result = conn.rpc("tasks").process("job-42")
 
-# Cast — sent to *all* workers, returns {worker_name: result} (in this case, only one worker)
-all_results = conn.cast().process("broadcast-job")
+# Every running copy of the service: {copy id: result}
+all_results = conn.broadcast("tasks").process("job-43")
 
 client.stop()
 ```
+
+Start `service.py` in several terminals to run several copies.
+
+### Several services in one process
+
+Services started on the same address share it. Each keeps its own name and its own workers, so a busy service does not hold up another. A `ServiceGroup` starts, joins and stops them together:
+
+```python
+from daffi import Service, ServiceGroup, TCPTransport
+
+class UserService(Service):
+    service_name = "users"
+
+    def get_user(self, user_id: int) -> str:
+        return f"user-{user_id}"
+
+class OrderService(Service):
+    service_name = "orders"
+
+    def place_order(self, item: str) -> str:
+        return f"ordered {item}"
+
+group = ServiceGroup(UserService(), OrderService())
+group.start(TCPTransport("127.0.0.1", 5000))
+group.join()
+```
+
+The same group can serve through a Router with `group.connect_to_router(...)`.
+
+From the client process:
+
+```python
+from daffi import Client, TCPTransport
+
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 5000))
+
+conn.rpc("users").get_user(1)
+conn.rpc("orders").place_order("book")
+
+client.stop()
+```
+
+See [Several services in one process](https://600apples.github.io/daffi/usage/service/#several-services-in-one-process).
+
 ---
 
 ## Communication patterns
 
-Daffi provides several communication patterns through the connection handle returned by `client.connect()`.
+`client.connect()` returns the connection that makes calls:
 
 ```python
-conn = client.connect()
+from daffi import Client, TCPTransport
+
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 6000))
 ```
 
-Each method returns a proxy that allows remote functions to be invoked through attribute access.
-
-### RPC — `rpc()`
-
-Execute a remote function and wait for its result.
-
-In a Router topology, calls are distributed across matching workers using round-robin selection.
+Every call names the service first. The method is then called on what that returns:
 
 ```python
-result = conn.rpc().echo("hello")
-
-# Or 
-
-result = conn.rpc(
-    timeout=5,
-    serde=SerdeFormat.JSON,
-).add(1, 2)
+conn.rpc("users", timeout=5).get_user(1)
+#                 │          │              └ method and its arguments
+#                 │          └ options of the call
+#                 └ service
 ```
 
-To target a specific worker, use `receiver`:
+All call styles work the same with a stand-alone Service and through a Router.
+
+### Call and wait — `rpc()`
+
+Call one running copy of a service and return the result.
 
 ```python
-result = conn.rpc(
-    timeout=5,
-    receiver="worker-1",
-).process("task")
+result = conn.rpc("calc", timeout=5).add(1, 2)
 ```
 
-`receiver` is only relevant when connecting through a Router with multiple workers.
+If several copies run behind a Router, they take turns (round-robin).
 
-### Fire-and-forget — `rpc_nowait()`
+If a call fails, it raises an exception from `daffi.exceptions`: `CallTimeout` when there is no result within `timeout`, `RemoteCallError` when the method raised, `TransmissionFailure` when no connected process offers this service or method, and `Disconnected` when the connection was lost.
 
-Invoke a remote function without waiting for its result.
+### Call without waiting — `rpc_nowait()`
+
+Like `rpc()`, but returns nothing and does not wait. Errors in the method are not reported to the caller.
 
 ```python
-conn.rpc_nowait().notify("event happened")
+conn.rpc_nowait("audit").log_visit(1)
 ```
 
-### Broadcast — `cast()`
+### Call every copy — `broadcast()`
 
-Execute a remote function on all matching workers and collect their results.
-
-The returned dictionary maps worker names to their respective results.
+Call every running copy of one service and collect the results.
 
 ```python
-results = conn.cast(timeout=5).echo("ping")
-
-# Example:
-# {
-#     "worker-01": "ping",
-#     "worker-02": "ping",
-# }
+results = conn.broadcast("users", timeout=5).get_count()
+# → {"myhost-0x3f9a01c2": 3, "myhost-0x81c2d4e7": 5}
 ```
 
-### Broadcast without waiting — `cast_nowait()`
+- The keys are the generated ids of the copies.
+- If a copy fails, its value is the exception.
+- Other services are never called, even if they have a method of the same name.
+- With a stand-alone service the dict has one entry.
 
-Broadcast a function call without collecting results.
+### Call every copy without waiting — `broadcast_nowait()`
 
 ```python
-conn.cast_nowait().notify("broadcast event")
+conn.broadcast_nowait("users").clear_cache()
 ```
 
 ### Streaming — `stream()`
 
-Send data in chunks.
-
-The sender waits for acknowledgement before sending the next chunk.
-
-```python
-@callback
-def process_stream(data: bytes) -> None:
-    ...
-
-
-# Split a large payload into fixed-size chunks (e.g. 64 KiB)
-payload = open("large.bin", "rb").read()
-chunks = [payload[i:i + 65536] for i in range(0, len(payload), 65536)]
-
-sender = conn.stream(serde=SerdeFormat.OPAQUE)
-
-for chunk in chunks:
-    sender.process_stream(chunk)
-```
-
-Or pass an iterator / generator directly — `stream()` consumes it and sends each yielded value:
+Send an iterable chunk by chunk. The method is called once per chunk, and the next chunk is sent when the last one was handled, so a slow service slows the sender down.
 
 ```python
 def chunk_source(path: str, size: int = 65536):
@@ -264,32 +295,63 @@ def chunk_source(path: str, size: int = 65536):
         while chunk := f.read(size):
             yield chunk
 
-
-conn.stream(serde=SerdeFormat.OPAQUE).process_stream(
-    chunk_source("large.bin"),
-)
+conn.stream("files").receive_chunk(chunk_source("large.bin"))
 ```
+
+All chunks of one stream go to the same copy of the service. By default each chunk is sent as `OPAQUE`.
 
 ### Streaming without waiting — `stream_nowait()`
 
-Send streaming data without waiting for acknowledgements.
+Like `stream()`, but the chunks are sent without waiting for them to be handled.
 
 ```python
-conn.stream_nowait(serde=SerdeFormat.OPAQUE).process_stream(
-    chunk_source("large.bin"),
-)
+conn.stream_nowait("files").receive_chunk(chunk_source("large.bin"))
 ```
 
-See the communication patterns guide for additional examples and configuration options.
+### Without repeating the name — `bind()`
+
+`bind()` gives the same calls for one service. Name the service once, then leave it out of every call:
+
+```python
+from daffi import Client, TCPTransport
+
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 6000))
+
+users = conn.bind("users")
+
+# Same as conn.rpc("users", timeout=5).get_user(1)
+user = users.rpc(timeout=5).get_user(1)
+print(user)
+
+# Same as conn.rpc_nowait("users").log_visit(1)
+users.rpc_nowait().log_visit(1)
+
+# Same as conn.broadcast("users", timeout=5).get_count()
+counts = users.broadcast(timeout=5).get_count()
+print(counts)
+
+client.stop()
+```
+
+### Waiting for services
+
+A client often starts before all services are online. `wait_for_services()` blocks until each named service is offered by at least one process, so the start order does not matter:
+
+```python
+conn.wait_for_services("users", "orders", timeout=30)
+```
+
+See [Communication patterns](https://600apples.github.io/daffi/usage/call-styles/) for all options.
 
 ---
 
 ## Serialization
 
-Daffi supports multiple serialization formats, allowing applications to choose between 
+Daffi supports multiple serialization formats, allowing applications to choose between
 interoperability, readability, flexibility, and performance.
 
-Specify the desired format using `serde=SerdeFormat.X` on a communication method.
+Choose the format of one call with `serde=SerdeFormat.X`, or of all calls of a client with `Client(serde=SerdeFormat.X)`. The result comes back in the same format.
 
 | Format    | Description                                            | Typical use case                |
 |-----------|--------------------------------------------------------|---------------------------------|
@@ -301,144 +363,160 @@ Specify the desired format using `serde=SerdeFormat.X` on a communication method
 ### Examples
 
 ```python
-from daffi import Client, SerdeFormat
+from daffi import Client, SerdeFormat, TCPTransport
 
-conn = client.connect()
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 5000))
 
 # MessagePack (default)
-result = conn.rpc().add(1, 2)
+result = conn.rpc("calc", timeout=5).add(1, 2)
 
 # JSON
-result = conn.rpc(
-    serde=SerdeFormat.JSON,
-).add(1, 2)
+result = conn.rpc("calc", timeout=5, serde=SerdeFormat.JSON).add(1, 2)
 
 # Opaque binary data
-result = conn.rpc(
-    serde=SerdeFormat.OPAQUE,
-).receive_data(binary_payload)
+result = conn.rpc("files", timeout=5, serde=SerdeFormat.OPAQUE).receive_data(b"...")
+
+# JSON for every call that does not name a format
+json_client = Client(serde=SerdeFormat.JSON)
 ```
 
-### Pickle serialization
+Both `stream()` and `stream_nowait()` default to `OPAQUE`.
 
-Pickle supports Python-specific objects but requires special care.
+### Pickle serialization and security
 
-Deserializing untrusted pickle data can execute arbitrary code. 
+Deserializing untrusted pickle data can execute arbitrary code.
 Only use it when the sender and transmitted data are trusted.
 
-Daffi also provides a receiver-side deserialization policy:
+By default a service accepts every format, PICKLE included. Pass `serdes=SerdeFormat.SAFE` to refuse it:
 
 ```python
-serde=SerdeFormat.PICKLE
+from daffi import Service, SerdeFormat, TCPTransport
+
+service = Service("public", callbacks=[add])
+service.start(
+    TCPTransport("127.0.0.1", 5004),
+    serdes=SerdeFormat.SAFE,  # refuses PICKLE
+)
 ```
 
-The receiver can use:
-
-```python
-serdes=SerdeFormat.SAFE
-```
-
-to refuse pickle deserialization.
-
+`connect_to_router()` takes the same option. A request in a format outside `serdes=` is answered with `SerdeNotAllowed` and never decoded.
 
 ---
 
 ## Callbacks and concurrency
 
-Callbacks are Python functions or bound methods that can be invoked remotely by other nodes.
+Callbacks are the methods and functions that a `Service` offers to remote callers. Clients call them as `conn.rpc("<service_name>").<method>(...)`.
 
-### Defining callbacks
+Only a `Service` offers callbacks. A `Client` only calls them.
 
-Use the `@callback` decorator to register a remotely callable function.
+### A class
 
-```python
-from daffi import callback
-
-
-@callback
-def echo(payload):
-    return payload
-
-
-@callback
-def compute(x: int, y: int) -> int:
-    return x * y
-```
-
-Callback registration happens at import time.
-
-Both `Service` and `Client` instances can expose callbacks.
-
-### Concurrent callback execution
-
-By default, each node executes incoming callbacks sequentially using a single execution thread:
+Inherit from `Service`. Every public method is offered:
 
 ```python
-workers=1
+from daffi import Service, TCPTransport, local
+
+class TextService(Service):
+    service_name = "text"
+
+    def __init__(self, language: str) -> None:
+        self._language = language
+
+    def upper(self, text: str) -> str:
+        return text.upper()
+
+    @local
+    def reset(self) -> None:
+        """Not offered: only callable in this process."""
+        ...
+
+service = TextService("en")
+service.start(TCPTransport("127.0.0.1", 5003))
 ```
 
-To execute multiple callbacks concurrently, configure the `workers` parameter.
+**Not offered are:**
+
+- names that start with `_`
+- methods marked `@local`
+- class methods
+- the names `Service` defines itself, such as `start`, `stop` and `join`
+- `on_client_connect` and `on_client_disconnect`, see [Event handlers](https://600apples.github.io/daffi/usage/events/)
+
+### Functions
+
+A service can also be made of functions:
+
+```python
+from daffi import Service
+
+def get_user(user_id: int) -> str:
+    return f"user-{user_id}"
+
+users = Service("users", callbacks=[get_user])
+
+@users.callback
+def delete_user(user_id: int) -> bool:
+    return True
+```
+
+If a callback raises, the caller gets a `RemoteCallError` with the name and message of the original exception. The service keeps running.
+
+### Concurrent calls
+
+By default a service runs its calls one after another. Pass `workers` to run several at a time:
 
 ```python
 import time
 
-from daffi import Service, callback, TCPTransport
+from daffi import Service, TCPTransport
 
+tasks = Service("tasks")
 
-@callback
+@tasks.callback
 def slow_task(n: int) -> int:
     time.sleep(1)
     return n * n
 
-
-svc = Service(
-    workers=4,
-    transport=TCPTransport("127.0.0.1", 5000),
-)
-
-svc.start()
-svc.join()
+tasks.start(TCPTransport("127.0.0.1", 5000), workers=4)
+tasks.join()
 ```
 
-With `workers=4`, up to four callbacks can execute concurrently.
+With `workers=4`, up to four calls of this service run at the same time, each in its own thread. `connect_to_router()` takes the same option.
 
-The same parameter is available on a `Client` acting as a worker:
+Every service has workers of its own, also when several share an address or a connection. A busy service never holds up another. In a `ServiceGroup`, `workers=4` gives four to each service.
 
-```python
-client = Client(
-    app_name="worker-1",
-    workers=8,
-    transport=TCPTransport("127.0.0.1", 6000),
-)
-```
+Calls beyond that wait in a queue. When more than 65,536 calls or 256 MiB are waiting for one service, new ones are refused with `ServiceOverloaded`.
 
+See the [callbacks guide](https://600apples.github.io/daffi/usage/callbacks/) for details.
+
+---
 
 ## Native runtime
 
-Daffi's compiled core supports two connection-handling models, configurable through the `runtime` argument.
+Daffi's compiled core supports two connection-handling models, selected with the `runtime` option of `start()`, `connect_to_router()` and `connect()`.
+
+The model only changes how the native core waits for network data. Callbacks, call styles, serialization formats, and the Python API are the same in both models.
+
+> [`daffi.aio`](https://600apples.github.io/daffi/usage/aio/) is the Python asyncio API. The native runtime decides how the compiled core waits for sockets. The two are independent — `daffi.aio` works with either model.
 
 ### Runtime modes
 
 | Runtime   | Description                                                              |
 |-----------|--------------------------------------------------------------------------|
 | `threads` | Creates an operating-system thread for each connection. Default runtime. |
-| `evented` | Multiplexes connections across a small number of event-loop threads.     |
+| `evented` | Multiplexes connections across a small number of event-loop threads. Uses `epoll` on Linux and `kqueue` on macOS. |
 
 ### Selecting a runtime
+
+The first `Router`, `Service` or `Client` that starts selects the runtime of its process. Omitting `runtime` selects `threads`. A process cannot mix the two models; conflicting initialization raises `InitializationError`.
 
 ```python
 from daffi import Runtime, Router, TCPTransport
 
-router = Router(
-    transport=TCPTransport("127.0.0.1", 6000),
-    runtime=Runtime.EVENTED,
-)
+router = Router()
+router.start(TCPTransport("127.0.0.1", 6000), runtime=Runtime.EVENTED)
 ```
-
-Omitting `runtime` selects the default `threads` implementation.
-
-The runtime is selected per process. 
-A process cannot mix the two runtime models; conflicting initialization raises `InitializationError`.
 
 ### Event-loop configuration
 
@@ -450,21 +528,20 @@ The default is one loop per CPU, capped at 64.
 DAFFI_EVENT_LOOPS=4 python router.py
 ```
 
-> The runtime selection is independent of `daffi.aio`, which provides Daffi's Python asyncio API
-and works with both native runtime models.
-
 ### Choosing a runtime
 
 Use `threads` when:
 
-- Connections may be slow to read large messages or streams.
+- Connections may be slow to read large messages or streams. In the evented model a stalled peer can briefly hold up other connections on the same loop.
 - Your application primarily uses connections that benefit from independent thread handling.
+- Most clients are browsers (WebSocket). WebSocket sessions keep a dedicated thread in both models.
 
 Use `evented` when:
 
 - A Router or Service needs to maintain many simultaneous connections.
-- Native thread count is a limiting resource.
-- Most connections are idle, such as workers waiting for tasks.
+- Native thread count is a limiting resource (containers with a low `pids` limit, small memory requests).
+- Most connections are idle, such as services waiting for calls.
+- One process opens many `Client` connections.
 
 See the [runtime guide](https://600apples.github.io/daffi/usage/runtime/) for implementation details.
 
@@ -474,9 +551,7 @@ See the [runtime guide](https://600apples.github.io/daffi/usage/runtime/) for im
 
 Daffi supports multiple transport mechanisms for communication between processes.
 
-`Client` accepts a single transport. 
-`Router` and `Service` accept one transport or a sequence of them — every listener shares that node's membership, 
-and `start()` brings all of them up together.
+The address is given when a node starts: `client.connect(transport)`, `service.start(transport)`, `service.connect_to_router(transport)`, `router.start(transport)`. The two that listen, `service.start()` and `router.start()`, also take a list of transports.
 
 ### TCP
 
@@ -485,15 +560,11 @@ Use `TCPTransport` to communicate between processes over a network or localhost.
 ```python
 from daffi import Service, Client, TCPTransport
 
-svc = Service(
-    transport=TCPTransport("127.0.0.1", 5000),
-)
-svc.start()
+calc = Service("calc", callbacks=[add])
+calc.start(TCPTransport("127.0.0.1", 5000))
 
-client = Client(
-    transport=TCPTransport("127.0.0.1", 5000),
-)
-conn = client.connect()
+client = Client()
+conn = client.connect(TCPTransport("127.0.0.1", 5000))
 ```
 
 ### Unix domain sockets
@@ -503,92 +574,100 @@ Use `UnixTransport` for inter-process communication on the same machine, without
 ```python
 from daffi import Service, Client, UnixTransport
 
-svc = Service(
-    transport=UnixTransport("/tmp/daffi.sock"),
-)
-svc.start()
+calc = Service("calc", callbacks=[add])
+calc.start(UnixTransport("/tmp/daffi.sock"))
 
-client = Client(
-    transport=UnixTransport("/tmp/daffi.sock"),
-)
-conn = client.connect()
+client = Client()
+conn = client.connect(UnixTransport("/tmp/daffi.sock"))
 ```
+
+The API is identical to TCP — only the transport constructor changes.
 
 ### Multiple transports
 
-A common pattern is to expose both TCP (for remote clients or workers) and a Unix socket (for processes on the same host):
+A listener can take a list of transports, for example TCP for remote peers and a Unix socket for processes on the same host:
 
 ```python
-from daffi import Router, Client, TCPTransport, UnixTransport
+from daffi import Router, Service, Client, TCPTransport, UnixTransport
 
-tcp = TCPTransport("0.0.0.0", 6000)
-unix = UnixTransport("/tmp/daffi.sock")
+router = Router()
+router.start([
+    TCPTransport("0.0.0.0", 6000),
+    UnixTransport("/tmp/daffi.sock"),
+])
 
-router = Router(
-    transport=[tcp, unix],
-)
-router.start()
+# A service on another machine connects over TCP
+tasks = Service("tasks", callbacks=[process])
+tasks.connect_to_router(TCPTransport("192.168.1.10", 6000))
 
-# Remote worker connects over TCP
-remote = Client(
-    app_name="worker-remote",
-    transport=TCPTransport("127.0.0.1", 6000),
-)
-remote.connect()
-
-# Co-located client connects over the Unix socket
-local = Client(
-    app_name="worker-local",
-    transport=UnixTransport("/tmp/daffi.sock"),
-)
-local.connect()
+# A client on the same machine connects over the Unix socket
+client = Client()
+conn = client.connect(UnixTransport("/tmp/daffi.sock"))
 ```
 
-Choose the transport according to your deployment environment:
-
-- **TCP:** Communication between processes on the same or different machines.
-- **Unix sockets:** Local inter-process communication.
-- **Both:** TCP for remote peers, Unix for co-located clients or workers.
+With several, all of them come up or none does. Different listeners may use different TLS settings — for example TLS on TCP and plaintext on a Unix socket.
 
 ---
 
 ## Event handlers
 
-Daffi provides event handlers for monitoring changes in network membership.
+Services and clients can be told when a peer joins or leaves. Each handler receives the name of that peer as a string:
 
-Register handlers with `on_member_added` and `on_member_removed`. Each handler receives the peer's `app_name` as a string.
+- for a client, its `client_name`
+- for a process that runs services, its generated id, such as `myhost-0x3f9a01c2` (the same id that `broadcast()` uses)
+
+A stand-alone service sees the clients that connect to it. Behind a Router, every service and client sees all the others.
+
+Only changes are reported. Peers that were there before are not.
+
+### In a service class
+
+Define `on_client_connect` and `on_client_disconnect`. They are not offered to clients:
 
 ```python
 from daffi import Service, TCPTransport
 
+class ChatService(Service):
+    service_name = "chat"
 
-svc = Service(
-    transport=TCPTransport("127.0.0.1", 5000),
-)
+    def __init__(self) -> None:
+        self._online: set[str] = set()
 
+    def on_client_connect(self, name: str) -> None:
+        self._online.add(name)
+        print(f"connected: {name}")
 
-@svc.on_member_added
-def on_join(member: str) -> None:
-    print(f"connected: {member}")
+    def on_client_disconnect(self, name: str) -> None:
+        self._online.discard(name)
+        print(f"disconnected: {name}")
 
+    def online(self) -> list[str]:
+        return sorted(self._online)
 
-@svc.on_member_removed
-def on_leave(member: str) -> None:
-    print(f"disconnected: {member}")
-
-
-svc.start()
-svc.join()
+service = ChatService()
+service.start(TCPTransport("127.0.0.1", 5009))
+service.join()
 ```
 
-| Method | Description |
-|---|---|
-| `on_member_added` | Called when a node joins the network. |
-| `on_member_removed` | Called when a node leaves the network. |
+### With decorators
 
-Both `Service` and `Client` support these methods.
+`on_member_added` and `on_member_removed` work on any service and on a client:
 
-Event handlers are useful for monitoring network membership, tracking worker availability, and implementing application-level lifecycle logic.
+```python
+from daffi import Client, TCPTransport
+
+client = Client(client_name="watcher")
+
+@client.on_member_added
+def joined(name: str) -> None:
+    print(f"connected: {name}")
+
+conn = client.connect(TCPTransport("127.0.0.1", 6000))
+```
+
+Register handlers before `start()`, `connect_to_router()` or `connect()`, so that no event is missed. Several handlers run in the order they were registered.
+
+To wait until a service can be called, use `conn.wait_for_services("users")` instead of events.
 
 ---
 
@@ -598,6 +677,8 @@ Daffi supports TLS encryption for TCP connections.
 
 TLS allows clients to verify the server's identity and protects communication against network interception.
 
+`cert`, `key`, and `ca` accept either a **filesystem path** or the **PEM material** itself.
+
 ### TLS configuration
 
 Configure TLS on the server-side transport:
@@ -605,42 +686,106 @@ Configure TLS on the server-side transport:
 ```python
 from daffi import Router, TCPTransport
 
-router = Router(
-    transport=TCPTransport(
+router = Router()
+router.start(
+    TCPTransport(
         "127.0.0.1",
         6000,
         tls=True,
         cert="/path/to/server.crt",
         key="/path/to/server.key",
-    ),
+    )
 )
-
-router.start()
 ```
 
-Configure the Client with the trusted CA certificate:
+Configure the clients, and the services that connect to a Router, with the trusted CA certificate:
 
 ```python
 from daffi import Client, TCPTransport
 
-client = Client(
-    transport=TCPTransport(
+client = Client()
+conn = client.connect(
+    TCPTransport(
         "127.0.0.1",
         6000,
         tls=True,
         ca="/path/to/ca.crt",
-    ),
+    )
 )
-
-conn = client.connect()
 ```
 
 ### Certificate configuration
 
-The transport accepts certificate, private key, and CA material through filesystem paths or PEM data.
+| Parameter | Role | Description |
+|---|---|---|
+| `tls=True` | Both | Enable TLS on this transport. |
+| `cert` | Server / client | Path or PEM for the local certificate (server identity, or client identity for mTLS). |
+| `key` | Server / client | Path or PEM for the local private key. |
+| `ca` | Server / client | Path or PEM for the peer trust store. On a **listener**, non-empty `ca` enables **mutual TLS**. On a **client**, the trust store used to verify the server. Empty on the client = the system trust store. |
+| `verify` | Client | `True` (default) verifies the server. `False` accepts any certificate: traffic is encrypted, but anyone on the path can impersonate the server. |
 
-- `cert` — Server certificate.
-- `key` — Server private key.
-- `ca` — Certificate authority used by the Client to verify the server.
+These options live on `TCPTransport` / `UnixTransport`, not on `Router` / `Service` / `Client`.
 
 **Security recommendation:** Configure certificate verification in production. Disabling server certificate verification exposes connections to man-in-the-middle attacks.
+
+### Mutual TLS
+
+Set `ca` on the listening transport and give the client matching `cert` / `key` (and usually the same `ca` to verify the server). See [Security](https://600apples.github.io/daffi/usage/tls/) for a full example.
+
+---
+
+## Async interface
+
+`daffi.aio` is the asyncio version of the Daffi API. It has the same classes with the same arguments; the methods that wait are coroutines, and the event loop is never blocked.
+
+The native runtime (`threads` / `evented`) is independent of `daffi.aio`: both work with it.
+
+Service:
+
+```python
+import asyncio
+from daffi import TCPTransport
+from daffi.aio import AsyncService
+
+class CalcService(AsyncService):
+    service_name = "calc"
+
+    async def multiply(self, a: int, b: int) -> int:
+        return a * b
+
+async def main():
+    service = CalcService()
+    await service.start(TCPTransport("127.0.0.1", 6001))
+    await service.join()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Client:
+
+```python
+import asyncio
+from daffi import TCPTransport
+from daffi.aio import AsyncClient
+
+async def main():
+    client = AsyncClient()
+    conn = await client.connect(TCPTransport("127.0.0.1", 6001))
+
+    result = await conn.rpc("calc", timeout=5).multiply(6, 7)
+    print(result)  # → 42
+
+    await client.stop()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+- `async def` methods run on the event loop.
+- Plain `def` methods run on threads of the service, so they do not block the loop.
+- A sync `Service` cannot run `async def` methods. Use `AsyncService` for them.
+
+All call styles of the sync interface exist, with `await` in front.
+
+See the [async guide](https://600apples.github.io/daffi/usage/aio/) for the Router topology and the rest of the API.

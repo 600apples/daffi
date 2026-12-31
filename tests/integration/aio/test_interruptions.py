@@ -11,127 +11,60 @@ import asyncio
 import multiprocessing as mp
 import os
 import signal
-import time
 
 import pytest
 
 from .conftest import (
     HOST,
+    SERVICE,
     TIMEOUT,
-    wait_for_port,
-    wait_for_members,
-    silence_subprocess,
+    proc_routed_service,
+    proc_router,
+    proc_service,
     quiet_kill,
+    wait_for_copies,
+    wait_for_port,
+    wait_for_services,
 )
 from daffi.exceptions import InitializationError, TransmissionFailure
 
-# ── subprocess entry points ───────────────────────────────────────────────────
+# ── fixtures and helpers ──────────────────────────────────────────────────────
 
 
-def _proc_service(runtime: str, port: int) -> None:
-    silence_subprocess(runtime)
-
-    async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncService
-
-        @callback
-        async def echo(payload):
-            return payload
-
-        svc = AsyncService(
-            app_name="intr-aio-svc", transport=TCPTransport(HOST, port), runtime=runtime
-        )
-        await svc.start()
-        await svc.join()
-
-    asyncio.run(_main())
-
-
-def _proc_router(runtime: str, port: int) -> None:
-    silence_subprocess(runtime)
-
-    async def _main():
-        from daffi.aio import AsyncRouter
-        from daffi import TCPTransport
-
-        r = AsyncRouter(
-            app_name="intr-aio-router",
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-        )
-        await r.start()
-        await r.join()
-
-    asyncio.run(_main())
-
-
-def _proc_worker(runtime: str, port: int, name: str = "intr-aio-worker") -> None:
-    silence_subprocess(runtime)
-
-    async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncClient
-
-        @callback
-        async def echo(payload):
-            return payload
-
-        client = AsyncClient(
-            app_name=name, transport=TCPTransport(HOST, port), runtime=runtime
-        )
-        await client.connect()
-        await client.join()
-
-    asyncio.run(_main())
-
-
-# ── fixtures ──────────────────────────────────────────────────────────────────
+def _start(target, port: int) -> mp.Process:
+    proc = mp.Process(target=target, args=(active_runtime(), port), daemon=True)
+    proc.start()
+    return proc
 
 
 @pytest.fixture
 def live_service(free_port):
-    proc = mp.Process(
-        target=_proc_service,
-        args=(
-            active_runtime(),
-            free_port,
-        ),
-        daemon=True,
-    )
-    proc.start()
-    wait_for_port(free_port)
-    time.sleep(0.15)
+    proc = _start(proc_service, free_port)
+    wait_for_port(free_port, proc=proc)
+    wait_for_services(free_port, SERVICE)
     yield free_port, proc
     quiet_kill(proc)
 
 
 @pytest.fixture
-def router_with_one_worker(free_port):
-    rproc = mp.Process(
-        target=_proc_router,
-        args=(
-            active_runtime(),
-            free_port,
-        ),
-        daemon=True,
-    )
-    rproc.start()
-    wait_for_port(free_port)
+def router_with_two_copies(free_port):
+    """Router and two copies of one service; yields the port and the copies."""
+    router = _start(proc_router, free_port)
+    wait_for_port(free_port, proc=router)
+    copies = [_start(proc_routed_service, free_port) for _ in range(2)]
+    wait_for_copies(free_port, SERVICE, 2)
+    yield free_port, copies
+    for proc in (*copies, router):
+        quiet_kill(proc)
 
-    wproc = mp.Process(
-        target=_proc_worker,
-        args=(
-            active_runtime(),
-            free_port,
-        ),
-        daemon=True,
-    )
-    wproc.start()
-    wait_for_members(free_port, {"intr-aio-worker"})
-    yield free_port, rproc, wproc
-    quiet_kill(wproc)
-    quiet_kill(rproc)
+
+async def _connect(port: int):
+    from daffi import TCPTransport
+    from daffi.aio import AsyncClient
+
+    client = AsyncClient()
+    conn = await client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+    return client, conn
 
 
 # ── tests ──────────────────────────────────────────────────────────────────────
@@ -142,19 +75,11 @@ class TestServiceKilledAsync:
 
     async def test_service_killed_raises_transmission_failure(self, live_service):
         """After the service is killed, the next rpc() call raises TransmissionFailure."""
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
         port, svc_proc = live_service
-        client = AsyncClient(
-            app_name="intr-killed",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = await client.connect()
+        client, conn = await _connect(port)
 
         # Give one good call to confirm the connection is live.
-        assert await conn.rpc(timeout=TIMEOUT).echo("alive") == "alive"
+        assert await conn.rpc(SERVICE, timeout=TIMEOUT).echo("alive") == "alive"
 
         # Kill the service process abruptly.
         svc_proc.kill()
@@ -162,114 +87,65 @@ class TestServiceKilledAsync:
         await asyncio.sleep(0.3)
 
         try:
-            with pytest.raises(
-                (TransmissionFailure, OSError, ConnectionError, Exception)
-            ):
-                await conn.rpc(timeout=5).echo("dead")
+            with pytest.raises(TransmissionFailure):
+                await conn.rpc(SERVICE, timeout=5).echo("dead")
         finally:
             await client.stop()
 
     async def test_connect_to_dead_service_raises(self, free_port):
         """connect() to a port with no listener raises InitializationError."""
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="intr-dead-connect",
-            transport=TCPTransport(HOST, free_port),
-            runtime=active_runtime(),
-        )
         with pytest.raises(InitializationError):
-            await client.connect()
+            await _connect(free_port)
 
     async def test_service_frozen_raises_timeout(self, live_service):
         """SIGSTOP-frozen service: rpc() with short timeout raises TimeoutError."""
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
         port, svc_proc = live_service
-        client = AsyncClient(
-            app_name="intr-frozen",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = await client.connect()
+        client, conn = await _connect(port)
 
         os.kill(svc_proc.pid, signal.SIGSTOP)
         try:
             with pytest.raises(TimeoutError):
-                await conn.rpc(timeout=2).echo("frozen")
+                await conn.rpc(SERVICE, timeout=2).echo("frozen")
         finally:
             os.kill(svc_proc.pid, signal.SIGCONT)
             await client.stop()
 
     async def test_service_resumed_call_succeeds(self, live_service):
         """SIGSTOP then SIGCONT: rpc() eventually succeeds."""
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
         port, svc_proc = live_service
-        client = AsyncClient(
-            app_name="intr-resumed",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = await client.connect()
+        client, conn = await _connect(port)
 
         os.kill(svc_proc.pid, signal.SIGSTOP)
         await asyncio.sleep(0.1)
         os.kill(svc_proc.pid, signal.SIGCONT)
 
         try:
-            result = await conn.rpc(timeout=TIMEOUT).echo("resumed")
+            result = await conn.rpc(SERVICE, timeout=TIMEOUT).echo("resumed")
             assert result == "resumed"
         finally:
             await client.stop()
 
 
 @pytest.mark.asyncio
-class TestWorkerKilledAsync:
+class TestRoutedServiceKilledAsync:
 
-    async def test_one_worker_killed_cast_to_remaining_succeeds(
-        self, router_with_one_worker
+    async def test_one_copy_killed_broadcast_to_the_other_succeeds(
+        self, router_with_two_copies
     ):
-        """After killing one worker, a fresh cast() to surviving workers still works."""
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        port, rproc, wproc = router_with_one_worker
-
-        # Add a second worker so there's one surviving after we kill the first.
-        proc2 = mp.Process(
-            target=_proc_worker,
-            args=(active_runtime(), port, "intr-aio-worker2"),
-            daemon=True,
-        )
-        proc2.start()
-        wait_for_members(port, {"intr-aio-worker2"})
-
-        client = AsyncClient(
-            app_name="intr-cast-caller",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
-        )
-        conn = await client.connect()
-
-        # Verify both workers are reachable.
-        results = await conn.cast(timeout=TIMEOUT).echo("before-kill")
-        assert "intr-aio-worker" in results
-        assert "intr-aio-worker2" in results
-
-        # Kill the first worker.
-        wproc.kill()
-        wproc.join(timeout=5)
-        await asyncio.sleep(0.5)
-
+        """After killing one copy, a fresh broadcast() still reaches the other."""
+        port, copies = router_with_two_copies
+        client, conn = await _connect(port)
         try:
-            # Cast to surviving worker must succeed.
-            results = await conn.cast(timeout=TIMEOUT).echo("after-kill")
-            assert "intr-aio-worker2" in results
-            assert results["intr-aio-worker2"] == "after-kill"
+            # Verify both copies are reachable.
+            before = await conn.broadcast(SERVICE, timeout=TIMEOUT).echo("before-kill")
+            assert list(before.values()) == ["before-kill"] * 2
+
+            copies[0].kill()
+            copies[0].join(timeout=5)
+            await asyncio.sleep(0.5)
+
+            after = await conn.broadcast(SERVICE, timeout=TIMEOUT).echo("after-kill")
+            assert list(after.values()) == ["after-kill"]
+            assert after.keys() < before.keys()
         finally:
             await client.stop()
-            quiet_kill(proc2)

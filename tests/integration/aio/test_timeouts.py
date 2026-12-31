@@ -10,14 +10,21 @@ from tests.conftest import active_runtime
 import asyncio
 import multiprocessing as mp
 import time
+from contextlib import contextmanager
 
 import pytest
 
+from daffi import TCPTransport
+from daffi.aio import AsyncClient, AsyncService
+from daffi.exceptions import TransmissionFailure
+
 from .conftest import (
     HOST,
+    SERVICE,
     TIMEOUT,
     wait_for_port,
-    wait_for_members,
+    wait_for_copies,
+    wait_for_services,
     silence_subprocess,
     quiet_kill,
     proc_router,
@@ -25,7 +32,7 @@ from .conftest import (
 
 SLOW_SECS = 3.0
 SHORT_TO = 1
-N_WORKERS = 3
+N_COPIES = 3
 
 
 # ── subprocess entry points ───────────────────────────────────────────────────
@@ -35,119 +42,37 @@ def _proc_slow_service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncService
+        service = AsyncService(SERVICE)
 
-        @callback
+        @service.callback
         async def slow(payload):
             await asyncio.sleep(SLOW_SECS)
             return payload
 
-        @callback
+        @service.callback
         async def fast(payload):
             return payload
 
-        svc = AsyncService(
-            app_name="timeout-aio-svc",
-            workers=4,
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-        )
-        await svc.start()
-        await svc.join()
+        await service.start(TCPTransport(HOST, port), workers=4, runtime=runtime)
+        await service.join()
 
     asyncio.run(_main())
 
 
-def _proc_router_only(runtime: str, port: int) -> None:
+def _proc_routed_copy(runtime: str, port: int, delay: float) -> None:
+    """One copy of the service; its ``work`` takes *delay* seconds."""
     silence_subprocess(runtime)
 
     async def _main():
-        from daffi.aio import AsyncRouter
-        from daffi import TCPTransport
+        service = AsyncService(SERVICE)
 
-        r = AsyncRouter(
-            app_name="timeout-aio-router-only",
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-        )
-        await r.start()
-        await r.join()
-
-    asyncio.run(_main())
-
-
-def _proc_fast_worker(runtime: str, port: int, worker_id: int) -> None:
-    silence_subprocess(runtime)
-
-    async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncClient
-
-        @callback
+        @service.callback
         async def work(payload):
+            await asyncio.sleep(delay)
             return payload
 
-        client = AsyncClient(
-            app_name=f"timeout-aio-fast-{worker_id:02d}",
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-        )
-        await client.connect()
-        await client.join()
-
-    asyncio.run(_main())
-
-
-def _proc_slow_worker(runtime: str, port: int, worker_id: int) -> None:
-    silence_subprocess(runtime)
-
-    async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncClient
-
-        @callback
-        async def work(payload):
-            await asyncio.sleep(SLOW_SECS)
-            return payload
-
-        client = AsyncClient(
-            app_name=f"timeout-aio-slow-{worker_id:02d}",
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-        )
-        await client.connect()
-        await client.join()
-
-    asyncio.run(_main())
-
-
-def _proc_all_slow_workers(runtime: str, port: int, n: int) -> None:
-    silence_subprocess(runtime)
-
-    async def _main():
-        from daffi import callback, TCPTransport
-        from daffi.aio import AsyncClient
-
-        @callback
-        async def work(payload):
-            await asyncio.sleep(SLOW_SECS)
-            return payload
-
-        clients = []
-        for i in range(n):
-            c = AsyncClient(
-                app_name=f"timeout-aio-allslow-{i:02d}",
-                transport=TCPTransport(HOST, port),
-                runtime=runtime,
-            )
-            await c.connect()
-            clients.append(c)
-
-        # Wait until first client's join returns (on stop signal)
-        await clients[0].join()
-        for c in clients[1:]:
-            await c.stop()
+        await service.connect_to_router(TCPTransport(HOST, port), runtime=runtime)
+        await service.join()
 
     asyncio.run(_main())
 
@@ -167,15 +92,15 @@ def slow_service(free_port):
     )
     proc.start()
     wait_for_port(free_port)
-    time.sleep(0.2)
+    wait_for_services(free_port, SERVICE)
     yield free_port
     quiet_kill(proc)
 
 
 @pytest.fixture
-def router_no_workers(free_port):
+def router_no_services(free_port):
     proc = mp.Process(
-        target=_proc_router_only,
+        target=proc_router,
         args=(
             active_runtime(),
             free_port,
@@ -189,73 +114,37 @@ def router_no_workers(free_port):
     quiet_kill(proc)
 
 
-@pytest.fixture
-def cast_mixed(free_port):
-    rproc = mp.Process(
-        target=proc_router,
-        args=(
-            active_runtime(),
-            free_port,
-        ),
-        daemon=True,
-    )
-    rproc.start()
-    wait_for_port(free_port)
-
-    worker_procs = []
-    for i in range(N_WORKERS - 1):
+@contextmanager
+def _router_with_copies(port: int, delays: list[float]):
+    """A router and one copy of the service per entry of *delays*."""
+    procs = [mp.Process(target=proc_router, args=(active_runtime(), port), daemon=True)]
+    procs[0].start()
+    wait_for_port(port)
+    for delay in delays:
         p = mp.Process(
-            target=_proc_fast_worker, args=(active_runtime(), free_port, i), daemon=True
+            target=_proc_routed_copy, args=(active_runtime(), port, delay), daemon=True
         )
         p.start()
-        worker_procs.append(p)
+        procs.append(p)
+    wait_for_copies(port, SERVICE, len(delays))
 
-    slow_p = mp.Process(
-        target=_proc_slow_worker,
-        args=(active_runtime(), free_port, N_WORKERS - 1),
-        daemon=True,
-    )
-    slow_p.start()
-    worker_procs.append(slow_p)
+    yield port
 
-    expected = {f"timeout-aio-fast-{i:02d}" for i in range(N_WORKERS - 1)}
-    expected.add(f"timeout-aio-slow-{N_WORKERS - 1:02d}")
-    wait_for_members(free_port, expected, timeout=15.0, probe_name="to-aio-mixed-probe")
-
-    yield free_port, slow_p
-
-    for p in worker_procs:
+    for p in reversed(procs):
         quiet_kill(p)
-    quiet_kill(rproc)
 
 
 @pytest.fixture
-def cast_all_slow(free_port):
-    rproc = mp.Process(
-        target=proc_router,
-        args=(
-            active_runtime(),
-            free_port,
-        ),
-        daemon=True,
-    )
-    rproc.start()
-    wait_for_port(free_port)
+def broadcast_mixed(free_port):
+    """All copies are fast but one."""
+    with _router_with_copies(free_port, [0.0] * (N_COPIES - 1) + [SLOW_SECS]) as port:
+        yield port
 
-    wproc = mp.Process(
-        target=_proc_all_slow_workers,
-        args=(active_runtime(), free_port, N_WORKERS),
-        daemon=True,
-    )
-    wproc.start()
-    expected = {f"timeout-aio-allslow-{i:02d}" for i in range(N_WORKERS)}
-    wait_for_members(
-        free_port, expected, timeout=15.0, probe_name="to-aio-allslow-probe"
-    )
-    yield free_port
 
-    quiet_kill(wproc)
-    quiet_kill(rproc)
+@pytest.fixture
+def broadcast_all_slow(free_port):
+    with _router_with_copies(free_port, [SLOW_SECS] * N_COPIES) as port:
+        yield port
 
 
 # ── rpc() timeout tests ───────────────────────────────────────────────────────
@@ -265,35 +154,25 @@ def cast_all_slow(free_port):
 class TestRpcTimeoutAsync:
 
     async def test_slow_callback_raises_timeout_error(self, slow_service):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="to-rpc-slow",
-            transport=TCPTransport(HOST, slow_service),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, slow_service), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
             with pytest.raises(TimeoutError):
-                await conn.rpc(timeout=SHORT_TO).slow("hello")
+                await conn.rpc(SERVICE, timeout=SHORT_TO).slow("hello")
         finally:
             await client.stop()
 
     async def test_timeout_measures_wall_clock(self, slow_service):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="to-rpc-wall",
-            transport=TCPTransport(HOST, slow_service),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, slow_service), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
             t0 = time.monotonic()
             with pytest.raises(TimeoutError):
-                await conn.rpc(timeout=SHORT_TO).slow("x")
+                await conn.rpc(SERVICE, timeout=SHORT_TO).slow("x")
             elapsed = time.monotonic() - t0
             assert (
                 elapsed > 0.1
@@ -305,101 +184,75 @@ class TestRpcTimeoutAsync:
             await client.stop()
 
     async def test_connection_works_after_timeout(self, slow_service):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="to-rpc-recovery",
-            transport=TCPTransport(HOST, slow_service),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, slow_service), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
             with pytest.raises(TimeoutError):
-                await conn.rpc(timeout=SHORT_TO).slow("discard")
-            result = await conn.rpc(timeout=TIMEOUT).fast("ping")
+                await conn.rpc(SERVICE, timeout=SHORT_TO).slow("discard")
+            result = await conn.rpc(SERVICE, timeout=TIMEOUT).fast("ping")
             assert result == "ping"
         finally:
             await client.stop()
 
     async def test_multiple_timeouts_do_not_corrupt_store(self, slow_service):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="to-rpc-repeat",
-            transport=TCPTransport(HOST, slow_service),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, slow_service), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
             for _ in range(3):
                 with pytest.raises(TimeoutError):
-                    await conn.rpc(timeout=SHORT_TO).slow("x")
-            result = await conn.rpc(timeout=TIMEOUT).fast("after-timeouts")
+                    await conn.rpc(SERVICE, timeout=SHORT_TO).slow("x")
+            result = await conn.rpc(SERVICE, timeout=TIMEOUT).fast("after-timeouts")
             assert result == "after-timeouts"
         finally:
             await client.stop()
 
-    async def test_no_receiver_raises_on_call(self, router_no_workers):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-        from daffi.exceptions import TransmissionFailure
-
-        client = AsyncClient(
-            app_name="to-rpc-norcv",
-            transport=TCPTransport(HOST, router_no_workers),
-            runtime=active_runtime(),
+    async def test_unknown_service_raises_on_call(self, router_no_services):
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, router_no_services), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
             t0 = time.monotonic()
-            with pytest.raises((ValueError, TransmissionFailure)):
-                await conn.rpc(timeout=TIMEOUT).echo("nobody home")
+            with pytest.raises(TransmissionFailure):
+                await conn.rpc(SERVICE, timeout=TIMEOUT).echo("nobody home")
             elapsed = time.monotonic() - t0
             assert elapsed < 2.0, f"Call to empty router hung for {elapsed:.3f}s"
         finally:
             await client.stop()
 
     async def test_zero_timeout_waits_indefinitely(self, slow_service):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="to-rpc-inf",
-            transport=TCPTransport(HOST, slow_service),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, slow_service), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
-            result = await conn.rpc(timeout=0).slow("infinite-wait")
+            result = await conn.rpc(SERVICE, timeout=0).slow("infinite-wait")
             assert result == "infinite-wait"
         finally:
             await client.stop()
 
 
-# ── cast() timeout tests ──────────────────────────────────────────────────────
+# ── broadcast() timeout tests ─────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-class TestCastTimeoutAsync:
+class TestBroadcastTimeoutAsync:
 
-    async def test_all_workers_slow_result_dict_contains_timeout_errors(
-        self, cast_all_slow
+    async def test_all_copies_slow_result_dict_contains_timeout_errors(
+        self, broadcast_all_slow
     ):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="to-cast-allslow",
-            transport=TCPTransport(HOST, cast_all_slow),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, broadcast_all_slow), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
-            results = await conn.cast(timeout=SHORT_TO).work("broadcast")
+            results = await conn.broadcast(SERVICE, timeout=SHORT_TO).work("broadcast")
             assert isinstance(results, dict)
-            assert len(results) == N_WORKERS
+            assert len(results) == N_COPIES
             for name, val in results.items():
                 assert isinstance(
                     val, TimeoutError
@@ -407,88 +260,68 @@ class TestCastTimeoutAsync:
         finally:
             await client.stop()
 
-    async def test_one_slow_worker_partial_result(self, cast_mixed):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        port, slow_proc = cast_mixed
-        slow_name = f"timeout-aio-slow-{N_WORKERS - 1:02d}"
-
-        client = AsyncClient(
-            app_name="to-cast-mixed",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
+    async def test_one_slow_copy_partial_result(self, broadcast_mixed):
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, broadcast_mixed), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
-            results = await conn.cast(timeout=SHORT_TO).work("payload")
+            results = await conn.broadcast(SERVICE, timeout=SHORT_TO).work("payload")
             assert isinstance(results, dict)
-            assert slow_name in results
-            assert isinstance(results[slow_name], TimeoutError)
-            fast_names = [k for k in results if k != slow_name]
-            assert len(fast_names) == N_WORKERS - 1
-            for name in fast_names:
-                assert results[name] == "payload", f"{name}: {results[name]!r}"
+            assert len(results) == N_COPIES
+            slow = [v for v in results.values() if isinstance(v, TimeoutError)]
+            assert len(slow) == 1, f"expected one TimeoutError: {results!r}"
+            fast = [v for v in results.values() if not isinstance(v, TimeoutError)]
+            assert fast == ["payload"] * (N_COPIES - 1)
         finally:
             await client.stop()
 
-    async def test_cast_nowait_returns_immediately_with_slow_workers(
-        self, cast_all_slow
+    async def test_broadcast_nowait_returns_immediately_with_slow_copies(
+        self, broadcast_all_slow
     ):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="to-castnw-slow",
-            transport=TCPTransport(HOST, cast_all_slow),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, broadcast_all_slow), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
             t0 = time.monotonic()
-            await conn.cast_nowait().work("fire-and-forget")
+            await conn.broadcast_nowait(SERVICE).work("fire-and-forget")
             elapsed = time.monotonic() - t0
-            assert elapsed < 1.0, f"cast_nowait() blocked for {elapsed:.3f}s"
+            assert elapsed < 1.0, f"broadcast_nowait() blocked for {elapsed:.3f}s"
         finally:
             await client.stop()
 
-    async def test_cast_partial_result_connection_still_works(self, cast_mixed):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        port, _ = cast_mixed
-        client = AsyncClient(
-            app_name="to-cast-recover",
-            transport=TCPTransport(HOST, port),
-            runtime=active_runtime(),
+    async def test_broadcast_partial_result_connection_still_works(
+        self, broadcast_mixed
+    ):
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, broadcast_mixed), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
-            results = await conn.cast(timeout=SHORT_TO).work("x")
+            results = await conn.broadcast(SERVICE, timeout=SHORT_TO).work("x")
             assert isinstance(results, dict)
-            # Connection still usable: fast workers echo fast
-            results2 = await conn.cast(timeout=TIMEOUT).work("still-alive")
+            # Connection still usable: the fast copies answer again
+            results2 = await conn.broadcast(SERVICE, timeout=TIMEOUT).work(
+                "still-alive"
+            )
             fast_names = [
                 k for k, v in results.items() if not isinstance(v, TimeoutError)
             ]
+            assert len(fast_names) == N_COPIES - 1
             for name in fast_names:
                 assert results2.get(name) == "still-alive"
         finally:
             await client.stop()
 
     async def test_rpc_nowait_returns_immediately(self, slow_service):
-        from daffi.aio import AsyncClient
-        from daffi import TCPTransport
-
-        client = AsyncClient(
-            app_name="to-rpcnw-slow",
-            transport=TCPTransport(HOST, slow_service),
-            runtime=active_runtime(),
+        client = AsyncClient()
+        conn = await client.connect(
+            TCPTransport(HOST, slow_service), runtime=active_runtime()
         )
-        conn = await client.connect()
         try:
             t0 = time.monotonic()
-            await conn.rpc_nowait().slow("ignored")
+            await conn.rpc_nowait(SERVICE).slow("ignored")
             elapsed = time.monotonic() - t0
             assert elapsed < 1.0, f"rpc_nowait() blocked for {elapsed:.3f}s"
         finally:

@@ -24,7 +24,7 @@ from .conftest import (
     proc_router,
     quiet_kill,
     silence_subprocess,
-    wait_for_members,
+    wait_for_services,
     wait_for_port,
 )
 
@@ -35,24 +35,20 @@ def _proc_hanging_service(runtime: str, port: int) -> None:
     silence_subprocess(runtime)
 
     async def _main():
-        from daffi import callback, TCPTransport
+        from daffi import TCPTransport
         from daffi.aio import AsyncService
 
-        @callback
+        svc = AsyncService(TARGET)
+
+        @svc.callback
         async def hang(*_):
             await asyncio.sleep(60)
 
-        @callback
+        @svc.callback
         async def add(a: int, b: int) -> int:
             return a + b
 
-        svc = AsyncService(
-            app_name=TARGET,
-            workers=4,
-            transport=TCPTransport(HOST, port),
-            runtime=runtime,
-        )
-        await svc.start()
+        await svc.start(TCPTransport(HOST, port), workers=4, runtime=runtime)
         await svc.join()
 
     asyncio.run(_main())
@@ -64,7 +60,7 @@ def _start_target(port: int) -> mp.Process:
     )
     proc.start()
     wait_for_port(port, proc=proc)
-    wait_for_members(port, {TARGET})
+    wait_for_services(port, TARGET)
     return proc
 
 
@@ -72,11 +68,9 @@ async def _connect(port: int, name: str):
     from daffi import TCPTransport
     from daffi.aio import AsyncClient
 
-    client = AsyncClient(
-        app_name=name, transport=TCPTransport(HOST, port), runtime=active_runtime()
-    )
-    conn = await client.connect()
-    await conn.wait_for_members(TARGET, timeout=10)
+    client = AsyncClient(client_name=name)
+    conn = await client.connect(TCPTransport(HOST, port), runtime=active_runtime())
+    await conn.wait_for_services(TARGET, timeout=10)
     return client, conn
 
 
@@ -95,9 +89,9 @@ async def test_pending_call_fails_when_the_client_stops(target, style):
     client, conn = await _connect(target, f"aio-pending-{style}")
     try:
         if style == "stream":
-            call = asyncio.ensure_future(conn.stream().hang([b"chunk"]))
+            call = asyncio.ensure_future(conn.stream(TARGET).hang([b"chunk"]))
         else:
-            call = asyncio.ensure_future(conn.rpc().hang())
+            call = asyncio.ensure_future(conn.rpc(TARGET).hang())
         await asyncio.sleep(0.5)
         assert not call.done()
     finally:
@@ -113,7 +107,7 @@ async def test_pending_call_fails_when_its_notifier_is_replaced(target):
 
     client, conn = await _connect(target, "aio-pending-replaced")
     try:
-        call = asyncio.ensure_future(conn.stream().hang([b"chunk"]))
+        call = asyncio.ensure_future(conn.stream(TARGET).hang([b"chunk"]))
         await asyncio.sleep(0.5)
         AsyncResponseNotifier.register(client._conn_num)
         with pytest.raises(Disconnected):
@@ -147,8 +141,8 @@ async def test_join_reconnects_after_the_server_restarts(free_port):
 
         await asyncio.wait_for(joiner, 30)
         assert not client._intentionally_stopped
-        await conn.wait_for_members(TARGET, timeout=10)
-        assert await conn.rpc(timeout=10).add(2, 3) == 5
+        await conn.wait_for_services(TARGET, timeout=10)
+        assert await conn.rpc(TARGET, timeout=10).add(2, 3) == 5
     finally:
         await client.stop()
         quiet_kill(proc)
@@ -170,12 +164,9 @@ async def test_sync_event_handlers_run_off_the_loop_in_order(router_port):
     from daffi import TCPTransport
     from daffi.aio import AsyncClient
 
-    client = AsyncClient(
-        app_name="aio-event-watcher",
-        transport=TCPTransport(HOST, router_port),
-        runtime=active_runtime(),
-    )
-    conn = await client.connect()
+    address = TCPTransport(HOST, router_port)
+    client = AsyncClient()
+    conn = await client.connect(address, runtime=active_runtime())
     seen: list = []
     threads: set = set()
     added = asyncio.Event()
@@ -195,12 +186,8 @@ async def test_sync_event_handlers_run_off_the_loop_in_order(router_port):
         loop.call_soon_threadsafe(done.set)
 
     try:
-        peer = AsyncClient(
-            app_name="aio-event-peer",
-            transport=TCPTransport(HOST, router_port),
-            runtime=active_runtime(),
-        )
-        await peer.connect()
+        peer = AsyncClient(client_name="aio-event-peer")
+        await peer.connect(address, runtime=active_runtime())
         await asyncio.wait_for(added.wait(), 10)
         await peer.stop()
         await asyncio.wait_for(done.wait(), 10)
