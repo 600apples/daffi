@@ -84,6 +84,9 @@ conn.rpc("calc", timeout=5).add(1, 2)
 
 ### Fixed
 
+- **A generated name could be refused on a host with a long hostname.** The
+  handshake accepts a name of at most 64 bytes. The hostname is now shortened
+  so that `hostname-0x…` fits.
 - **Messages over 64 KiB were slow since 4.0.1**, at 1 MiB about half as fast as
   before: the memory for each one went back to the system after use. Up to
   32 MiB of it is now kept for reuse per process, once messages of that size

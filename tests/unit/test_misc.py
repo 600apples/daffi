@@ -15,7 +15,7 @@ import pytest
 
 from daffi.utils.misc import is_lambda_function, iterable
 from daffi.utils.misc import uuid as daffi_uuid
-from daffi.utils.misc import string_uuid
+from daffi.utils.misc import MAX_NAME_LEN, generated_member_name, string_uuid
 
 # ══════════════════════════════════════════════════════════════════════════════
 # is_lambda_function
@@ -244,3 +244,20 @@ class TestStringUuid:
         for _ in range(20):
             n = int(string_uuid(), 16)
             assert 0 <= n < (1 << 32)
+
+
+class TestGeneratedMemberName:
+    """A generated node name always fits the handshake limit."""
+
+    def test_short_hostname_is_kept(self):
+        name = generated_member_name("myhost")
+        assert name.startswith("myhost-0x")
+        assert len(name.encode()) <= MAX_NAME_LEN
+
+    def test_long_hostname_is_shortened(self):
+        host = "iad20-fj918-739735a7-22b9-47cc-a94e-ec4e89723007-76FF332FBC6F.local"
+        assert len(host) > MAX_NAME_LEN
+        name = generated_member_name(host)
+        assert len(name.encode()) <= MAX_NAME_LEN
+        assert name.endswith(tuple("0123456789abcdef"))
+        assert "-0x" in name

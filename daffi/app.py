@@ -18,7 +18,7 @@ from daffi._serialization import SerdeFormat
 from daffi.utils import colors
 from daffi.utils.logger import get_daffi_logger, sync_native_log_level
 from daffi.exceptions import Disconnected, Evicted, InitializationError
-from daffi.utils.misc import string_uuid
+from daffi.utils.misc import MAX_NAME_LEN, generated_member_name
 from daffi._rpc_proxy import (
     RpcProxy,
     ClientConnection,
@@ -282,8 +282,12 @@ class Application(EventsMixin, ABC):
         self.__init_events__()
 
         if self.name is None:
-            self.name = f"{socket.gethostname()}-{string_uuid()}"
+            self.name = generated_member_name(socket.gethostname())
         self.name = str(self.name)
+        if not self.name or len(self.name.encode()) > MAX_NAME_LEN:
+            raise InitializationError(
+                f"name must be 1 to {MAX_NAME_LEN} bytes (got {self.name!r})"
+            )
         if "," in self.name:
             raise InitializationError(
                 f"client_name cannot contain a comma (got {self.name!r})"

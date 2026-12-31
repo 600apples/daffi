@@ -381,7 +381,10 @@ function _generateClientName() {
     } else {
         bytes[0] = (Math.random() * 0x100000000) >>> 0;
     }
-    return `${host}-0x${bytes[0].toString(16).padStart(8, '0')}`;
+    const suffix = `-0x${bytes[0].toString(16).padStart(8, '0')}`;
+    // The handshake refuses a name longer than 64 bytes.
+    if (host.length + suffix.length > 64) host = host.slice(0, 64 - suffix.length);
+    return host + suffix;
 }
 
 // Build an ordered list of candidate URLs to probe for app.wasm.

@@ -225,9 +225,11 @@ class _AsyncHarness:
         assert not queue.tasks
 
     async def until(self, condition) -> None:
-        async with asyncio.timeout(10):
+        async def _wait() -> None:
             while not condition():
                 await asyncio.sleep(0.005)
+
+        await asyncio.wait_for(_wait(), 10)
 
 
 class TestAsync:
